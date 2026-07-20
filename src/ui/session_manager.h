@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
@@ -8,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -46,6 +48,10 @@ struct SessionEntryT {
     // `cv` wakes any client blocked in wait_for_change. Both guarded by `mutex`.
     std::condition_variable cv;
     uint64_t version = 0;
+    // Wall-clock ms of the last visible state change (move/reroll/place/etc.),
+    // stamped at creation and in notify_changed. Read by the idle-session
+    // reaper; atomic so the reaper can sample it without taking entry->mutex.
+    std::atomic<int64_t> last_active_ms{0};
 };
 
 // ---------------------------------------------------------------------------
@@ -81,7 +87,20 @@ public:
     SessionManagerT(const PrecomputedTables& tables,
                     ProYamsNet* nn_model,
                     torch::Device device)
-        : tables_(tables), nn_model_(nn_model), device_(device) {}
+        : tables_(tables), nn_model_(nn_model), device_(device),
+          reaper_(&SessionManagerT::reap_loop, this) {}
+
+    ~SessionManagerT() {
+        {
+            std::lock_guard<std::mutex> lock(reaper_mutex_);
+            reaper_stop_ = true;
+        }
+        reaper_cv_.notify_all();
+        if (reaper_.joinable()) reaper_.join();
+    }
+
+    SessionManagerT(const SessionManagerT&)            = delete;
+    SessionManagerT& operator=(const SessionManagerT&) = delete;
 
     /// Create a new game session. Returns its ID. `player_type_count` players
     /// are configured; for 1v1 pass {p0_type, p1_type}; for 2v2 pass four.
@@ -115,6 +134,7 @@ public:
                         sizeof(s.state.dice));
         }
 
+        entry->last_active_ms.store(now_ms(), std::memory_order_relaxed);
         sessions_[id] = std::move(entry);
         return id;
     }
@@ -174,6 +194,7 @@ public:
             }
         }
 
+        entry->last_active_ms.store(now_ms(), std::memory_order_relaxed);
         sessions_[id] = std::move(entry);
         return id;
     }
@@ -213,6 +234,7 @@ public:
     void notify_changed(int id) {
         auto entry = get_entry(id);
         if (!entry) return;
+        entry->last_active_ms.store(now_ms(), std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(entry->mutex);
         ++entry->version;
         entry->cv.notify_all();
@@ -491,6 +513,37 @@ public:
         entry->session.reset();
         ++entry->version;
         entry->cv.notify_all();  // wake any long-poll waiter so it returns 404
+    }
+
+    // Drop sessions with no visible activity in the last `ttl_ms`. Clients only
+    // DELETE a game on an explicit "new game"/"exit"; a closed tab (or any
+    // shared game) never sends that, so finished and abandoned sessions would
+    // otherwise pin their ~2-5 MB scratch buffer forever. Runs on the reaper
+    // thread. Returns the number of sessions evicted.
+    int reap_idle_sessions(int64_t ttl_ms) {
+        const int64_t cutoff = now_ms() - ttl_ms;
+        std::vector<std::shared_ptr<Entry>> evicted;
+        {
+            std::lock_guard<std::mutex> lock(map_mutex_);
+            for (auto it = sessions_.begin(); it != sessions_.end();) {
+                if (it->second->last_active_ms.load(std::memory_order_relaxed) <
+                    cutoff) {
+                    evicted.push_back(std::move(it->second));
+                    it = sessions_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        // Tear down outside map_mutex_, mirroring remove_session, so any
+        // long-poll/SSE waiter wakes and the stream ends with a 404.
+        for (auto& entry : evicted) {
+            std::lock_guard<std::mutex> session_lock(entry->mutex);
+            entry->session.reset();
+            ++entry->version;
+            entry->cv.notify_all();
+        }
+        return static_cast<int>(evicted.size());
     }
 
     bool has_nn() const { return nn_model_ != nullptr; }
@@ -1579,6 +1632,24 @@ private:
         return false;
     }
 
+    // Background loop: every kReapIntervalMs, evict sessions idle past the TTL.
+    // Wakes early when the destructor sets reaper_stop_ so shutdown is prompt.
+    void reap_loop() {
+        std::unique_lock<std::mutex> lock(reaper_mutex_);
+        while (!reaper_stop_) {
+            reaper_cv_.wait_for(lock, std::chrono::milliseconds(kReapIntervalMs),
+                                [&] { return reaper_stop_; });
+            if (reaper_stop_) break;
+            lock.unlock();
+            reap_idle_sessions(kIdleTtlMs);
+            lock.lock();
+        }
+    }
+
+    // A session with no move in 3 hours is treated as abandoned/finished.
+    static constexpr int64_t kIdleTtlMs     = 3 * 60 * 60 * 1000;
+    static constexpr int64_t kReapIntervalMs = 10 * 60 * 1000;
+
     const PrecomputedTables& tables_;
     ProYamsNet*              nn_model_;
     torch::Device            device_;
@@ -1586,6 +1657,11 @@ private:
     std::map<int, std::shared_ptr<Entry>> sessions_;
     int next_session_id_ = 1;
     mutable std::mutex map_mutex_;
+
+    std::mutex              reaper_mutex_;
+    std::condition_variable reaper_cv_;
+    bool                    reaper_stop_ = false;
+    std::thread             reaper_;
 
     // Checkpoints loaded on demand for recorded-game replay evaluation, keyed
     // by path so each distinct checkpoint is held exactly once.

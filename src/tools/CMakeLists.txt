@@ -11,6 +11,23 @@ add_executable(golden_gen golden_gen.cc)
 target_link_libraries(golden_gen PRIVATE engine heuristic solver nlohmann_json::nlohmann_json)
 target_include_directories(golden_gen PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
+# tensor_fixture_gen — T58 (pro-yams TS tensor port) validation fixture
+# generator. Same dependency shape as golden_gen (no libtorch): plays games
+# with a heuristic/random policy mix and records generate_tensor() output at
+# each afterstate, using the real DP table cache as ground truth.
+add_executable(tensor_fixture_gen tensor_fixture_gen.cc)
+target_link_libraries(tensor_fixture_gen PRIVATE engine heuristic solver nlohmann_json::nlohmann_json)
+target_include_directories(tensor_fixture_gen PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+# onnx_export_dump — T59 (pro-yams on-device offline AI) export bridge, C++
+# side. LibTorch has no C++ torch.onnx.export equivalent, so this dumps a
+# loaded checkpoint's named parameters + a validation set of (input, output)
+# forward-pass pairs; a Python script reconstructs the equivalent nn.Module,
+# verifies parity against the dump, then calls torch.onnx.export.
+add_executable(onnx_export_dump onnx_export_dump.cc)
+target_link_libraries(onnx_export_dump PRIVATE model nlohmann_json::nlohmann_json)
+target_include_directories(onnx_export_dump PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
 # dp_distill_duel — one-off experiment tool: same NN checkpoint plays itself
 # with real vs. distilled DP tables to measure the resulting game-strength gap.
 add_executable(dp_distill_duel dp_distill_duel.cc)
