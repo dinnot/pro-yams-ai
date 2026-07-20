@@ -195,7 +195,7 @@ static void compute_pc_data(const BoardStateT<Traits>& board,
                             const PrecomputedTables& tables,
                             PCData& d) {
     const DPTables& dp = tables.dp_tables;
-    const bool dp_ready = !dp.dp_t1.empty();
+    const bool dp_ready = !dp.dp_t1.empty() || dp.distilled != nullptr;
     static const int kUpperTargets[5] = {60, 70, 80, 90, 100};
 
     d.upper_sum = ctx.upper_sum[p][col];

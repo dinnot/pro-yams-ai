@@ -1,0 +1,319 @@
+#include "solver/dp_tables_distilled.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+// Mirrors pro-yams/tools/dp-distill/distill.py's table constants exactly.
+constexpr int kNumTurns     = 79;
+constexpr int kNumVariants  = 5;
+constexpr int kUpperStates  = 6400;
+constexpr int kMiddleStates = 1690;
+constexpr int kLowerStates  = 17640;
+constexpr int kT1Out        = 100;   // curve slots R=1..100
+constexpr int kT4Out        = 106;   // curve slots S=0..105
+constexpr float kT4ValMax   = 605.0f;
+constexpr float kNegInf     = -1.0e30f;  // matches dp_tables_compute.cc's kNegInf
+constexpr float kMidEvScale = 61.0f;
+constexpr float kLowEvScale = 329.0f;
+constexpr uint32_t kBaseT4 =
+    static_cast<uint32_t>(kNumTurns) * kNumVariants * kUpperStates * kT1Out;
+constexpr uint32_t kDpmlMagic = 0x4C4D5044;  // 'DPML'
+
+// Feature vector v1 (49 dims) -- see 16_ai_inference_server.md / dp-distill's
+// README for the layout; ported directly from distill.py's upper_features().
+constexpr int kRadix[6]        = {5, 5, 4, 4, 4, 4};
+constexpr float kUpperMaxV[6]  = {5.f, 10.f, 15.f, 20.f, 25.f, 30.f};
+constexpr int kUpperVals0[5]   = {-1, 0, 3, 4, 5};
+constexpr int kUpperVals1[5]   = {-1, 0, 6, 8, 10};
+constexpr int kUpperVals2[4]   = {-1, 0, 12, 15};
+constexpr int kUpperVals3[4]   = {-1, 0, 16, 20};
+constexpr int kUpperVals4[4]   = {-1, 0, 20, 25};
+constexpr int kUpperVals5[4]   = {-1, 0, 24, 30};
+const int* const kUpperVals[6] = {kUpperVals0, kUpperVals1, kUpperVals2,
+                                  kUpperVals3, kUpperVals4, kUpperVals5};
+constexpr float kTCenters[6]   = {2.f, 8.f, 16.f, 28.f, 44.f, 62.f};
+constexpr int kFeatDim         = 49;
+
+void build_upper_features(int T, int v, int sc, float out[kFeatDim]) {
+    int idx = 0;
+    int s = sc;
+    float open_cnt = 0.f, pot = 0.f, thr = 0.f;
+    for (int ci = 0; ci < 6; ++ci) {
+        const int r = kRadix[ci];
+        const int cat = s % r;
+        s /= r;
+        for (int k = 0; k < r; ++k) out[idx++] = (k == cat) ? 1.0f : 0.0f;
+        const bool is_open = cat != 0;
+        const int val = kUpperVals[ci][cat];
+        open_cnt += is_open ? 1.0f : 0.0f;
+        pot += is_open ? kUpperMaxV[ci] : 0.0f;
+        const float thr_i = (is_open && val > 0) ? static_cast<float>(val) : 0.0f;
+        thr += thr_i;
+        out[idx++] = thr_i / kUpperMaxV[ci];
+    }
+    for (int k = 0; k < kNumVariants; ++k) out[idx++] = (k == v) ? 1.0f : 0.0f;
+    const float t = static_cast<float>(T) / 78.0f;
+    out[idx++] = t;
+    out[idx++] = t * t;
+    out[idx++] = open_cnt / 6.0f;
+    out[idx++] = pot / 105.0f;
+    out[idx++] = thr / 105.0f;
+    out[idx++] = std::min(static_cast<float>(T) / std::max(open_cnt, 1.0f), 12.0f) / 12.0f;
+    for (int c = 0; c < 6; ++c) {
+        const float d = (static_cast<float>(T) - kTCenters[c]) / 9.0f;
+        out[idx++] = std::exp(-d * d);
+    }
+    // idx == kFeatDim here by construction.
+}
+
+struct LinearLayer {
+    torch::Tensor weight;  // [out, in], float32, on target device
+    torch::Tensor bias;    // [out]
+    size_t bytes = 0;
+};
+
+LinearLayer read_linear_fp16(std::ifstream& f, torch::Device device) {
+    uint32_t rows = 0, cols = 0;
+    f.read(reinterpret_cast<char*>(&rows), 4);
+    f.read(reinterpret_cast<char*>(&cols), 4);
+    if (!f) throw std::runtime_error("dpml: truncated layer header");
+
+    std::vector<uint16_t> wbuf(static_cast<size_t>(rows) * cols);
+    f.read(reinterpret_cast<char*>(wbuf.data()), wbuf.size() * 2);
+    std::vector<uint16_t> bbuf(rows);
+    f.read(reinterpret_cast<char*>(bbuf.data()), bbuf.size() * 2);
+    if (!f) throw std::runtime_error("dpml: truncated layer data");
+
+    LinearLayer layer;
+    layer.weight = torch::from_blob(wbuf.data(), {static_cast<int64_t>(rows), static_cast<int64_t>(cols)},
+                                    torch::kFloat16).clone().to(torch::kFloat32).to(device);
+    layer.bias = torch::from_blob(bbuf.data(), {static_cast<int64_t>(rows)},
+                                  torch::kFloat16).clone().to(torch::kFloat32).to(device);
+    layer.bytes = wbuf.size() * 2 + bbuf.size() * 2;
+    return layer;
+}
+
+std::vector<LinearLayer> read_dpml(const std::string& path, torch::Device device,
+                                   uint32_t expect_kind, int expect_n_linear,
+                                   size_t* bytes_out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("dpml: cannot open " + path);
+
+    uint32_t magic = 0, container_version = 0, feature_version = 0, kind = 0, n_linear = 0;
+    f.read(reinterpret_cast<char*>(&magic), 4);
+    f.read(reinterpret_cast<char*>(&container_version), 4);
+    f.read(reinterpret_cast<char*>(&feature_version), 4);
+    f.read(reinterpret_cast<char*>(&kind), 4);
+    f.read(reinterpret_cast<char*>(&n_linear), 4);
+    if (!f || magic != kDpmlMagic || kind != expect_kind ||
+        static_cast<int>(n_linear) != expect_n_linear) {
+        throw std::runtime_error("dpml: bad header in " + path);
+    }
+    (void)container_version;
+    (void)feature_version;
+
+    std::vector<LinearLayer> layers;
+    layers.reserve(n_linear);
+    size_t total_bytes = 0;
+    for (uint32_t i = 0; i < n_linear; ++i) {
+        layers.push_back(read_linear_fp16(f, device));
+        total_bytes += layers.back().bytes;
+    }
+    if (bytes_out) *bytes_out += total_bytes;
+    return layers;
+}
+
+std::vector<float> read_q8_plane(std::ifstream& f, size_t n) {
+    std::vector<uint8_t> raw(n);
+    f.read(reinterpret_cast<char*>(raw.data()), n);
+    if (!f) throw std::runtime_error("q8: truncated table");
+    std::vector<float> out(n);
+    for (size_t i = 0; i < n; ++i) out[i] = raw[i] / 255.0f;
+    return out;
+}
+
+}  // namespace
+
+struct DistilledDpBackend::Impl {
+    torch::Device device;
+
+    // t1: body[0..3] (Linear+GELU each) then head (raw logits, no activation).
+    std::vector<LinearLayer> t1_layers;  // size 5: body x4 + head
+    // t4: body[0..3] (Linear+GELU each), then val head, then mask head.
+    std::vector<LinearLayer> t4_layers;  // size 6: body x4 + val + msk
+
+    std::vector<float> mid_prob, mid_ev;
+    std::vector<float> low_prob, low_ev;
+
+    std::vector<uint32_t> t1_patch_keys;
+    std::vector<uint8_t>  t1_patch_vals;
+    std::vector<uint32_t> t4_patch_keys;
+    std::vector<uint16_t> t4_patch_vals;
+
+    size_t bytes = 0;
+
+    explicit Impl(torch::Device dev) : device(dev) {}
+
+    torch::Tensor t1_forward_curve(int t, int v, int sc) const {
+        float feat[kFeatDim];
+        build_upper_features(t, v, sc, feat);
+        torch::NoGradGuard ng;
+        torch::Tensor h = torch::from_blob(feat, {1, kFeatDim}, torch::kFloat32).clone().to(device);
+        for (int i = 0; i < 4; ++i)
+            h = torch::gelu(torch::linear(h, t1_layers[i].weight, t1_layers[i].bias));
+        torch::Tensor logits = torch::linear(h, t1_layers[4].weight, t1_layers[4].bias);
+        torch::Tensor w = torch::softmax(logits, -1);
+        torch::Tensor curve = w.flip({-1}).cumsum(-1).flip({-1}).slice(1, 0, kT1Out);
+        return curve.to(torch::kCPU).contiguous();
+    }
+
+    void t4_forward_curves(int t, int v, int sc, torch::Tensor& fut, torch::Tensor& mask) const {
+        float feat[kFeatDim];
+        build_upper_features(t, v, sc, feat);
+        torch::NoGradGuard ng;
+        torch::Tensor h = torch::from_blob(feat, {1, kFeatDim}, torch::kFloat32).clone().to(device);
+        for (int i = 0; i < 4; ++i)
+            h = torch::gelu(torch::linear(h, t4_layers[i].weight, t4_layers[i].bias));
+        torch::Tensor z_raw = torch::linear(h, t4_layers[4].weight, t4_layers[4].bias);
+        torch::Tensor z = 15.0 * torch::tanh(z_raw / 15.0);
+        torch::Tensor p = torch::softmax(z, -1);
+        fut = p.cumsum(-1).slice(1, 0, kT4Out).to(torch::kCPU).contiguous();
+        torch::Tensor msk_raw = torch::linear(h, t4_layers[5].weight, t4_layers[5].bias);
+        mask = torch::sigmoid(msk_raw).to(torch::kCPU).contiguous();
+    }
+};
+
+DistilledDpBackend::DistilledDpBackend(const std::string& artifacts_dir, torch::Device device)
+    : impl_(std::make_unique<Impl>(device)) {
+    const std::string dir = artifacts_dir.empty() ? "." : artifacts_dir;
+    const std::string sep = (dir.back() == '/') ? "" : "/";
+
+    impl_->t1_layers = read_dpml(dir + sep + "t1.dpml", device, /*kind=*/1, /*n_linear=*/5, &impl_->bytes);
+    impl_->t4_layers = read_dpml(dir + sep + "t4.dpml", device, /*kind=*/2, /*n_linear=*/6, &impl_->bytes);
+
+    auto load_q8 = [&](const std::string& name, int per_tv_states,
+                       std::vector<float>& prob, std::vector<float>& ev, float ev_scale) {
+        std::ifstream f(dir + sep + name, std::ios::binary);
+        if (!f) throw std::runtime_error("q8: cannot open " + name);
+        uint32_t magic = 0, states = 0;
+        float scale = 0.0f;
+        f.read(reinterpret_cast<char*>(&magic), 4);
+        f.read(reinterpret_cast<char*>(&states), 4);
+        f.read(reinterpret_cast<char*>(&scale), 4);
+        if (!f || magic != kDpmlMagic || static_cast<int>(states) != per_tv_states) {
+            throw std::runtime_error("q8: bad header in " + name);
+        }
+        const size_t n_total = static_cast<size_t>(kNumTurns) * kNumVariants * per_tv_states;
+        prob = read_q8_plane(f, n_total);
+        std::vector<float> ev_raw = read_q8_plane(f, n_total);
+        ev.resize(n_total);
+        for (size_t i = 0; i < n_total; ++i) ev[i] = ev_raw[i] * ev_scale;
+        impl_->bytes += 2 * n_total;
+    };
+    load_q8("mid.q8", kMiddleStates, impl_->mid_prob, impl_->mid_ev, kMidEvScale);
+    load_q8("low.q8", kLowerStates, impl_->low_prob, impl_->low_ev, kLowEvScale);
+
+    {
+        std::ifstream f(dir + sep + "patches.bin", std::ios::binary);
+        if (!f) throw std::runtime_error("patches.bin: cannot open");
+        uint32_t magic = 0, n8 = 0, n16 = 0;
+        f.read(reinterpret_cast<char*>(&magic), 4);
+        f.read(reinterpret_cast<char*>(&n8), 4);
+        f.read(reinterpret_cast<char*>(&n16), 4);
+        if (!f || magic != kDpmlMagic) throw std::runtime_error("patches.bin: bad header");
+
+        impl_->t1_patch_keys.resize(n8);
+        f.read(reinterpret_cast<char*>(impl_->t1_patch_keys.data()), n8 * 4);
+        impl_->t1_patch_vals.resize(n8);
+        f.read(reinterpret_cast<char*>(impl_->t1_patch_vals.data()), n8 * 1);
+
+        impl_->t4_patch_keys.resize(n16);
+        f.read(reinterpret_cast<char*>(impl_->t4_patch_keys.data()), n16 * 4);
+        impl_->t4_patch_vals.resize(n16);
+        f.read(reinterpret_cast<char*>(impl_->t4_patch_vals.data()), n16 * 2);
+        if (!f) throw std::runtime_error("patches.bin: truncated");
+
+        impl_->bytes += n8 * 5 + n16 * 6;
+    }
+}
+
+DistilledDpBackend::~DistilledDpBackend() = default;
+
+size_t DistilledDpBackend::resident_bytes() const { return impl_->bytes; }
+
+float DistilledDpBackend::upper_prob(Variant v, const int8_t Sc[6], int T, int R) const {
+    const int t = std::clamp(T, 0, kNumTurns - 1);
+    const int r = std::max(std::clamp(R, 0, 100), 1);
+    const int sc = encode_upper(Sc);
+    const int vi = static_cast<int>(v);
+
+    torch::Tensor curve = impl_->t1_forward_curve(t, vi, sc);
+    float pred = curve[0][r - 1].item<float>();
+
+    const uint32_t key = ((static_cast<uint32_t>(t) * kNumVariants + vi) * kUpperStates + sc)
+                            * kT1Out + (r - 1);
+    auto it = std::lower_bound(impl_->t1_patch_keys.begin(), impl_->t1_patch_keys.end(), key);
+    if (it != impl_->t1_patch_keys.end() && *it == key) {
+        pred = impl_->t1_patch_vals[it - impl_->t1_patch_keys.begin()] / 255.0f;
+    }
+    return pred;
+}
+
+float DistilledDpBackend::upper_ev(Variant v, const int8_t Sc[6], int T, int current_sum) const {
+    const int t = std::clamp(T, 0, kNumTurns - 1);
+    const int s = std::clamp(current_sum, 0, 105);
+    const int sc = encode_upper(Sc);
+    const int vi = static_cast<int>(v);
+
+    torch::Tensor fut, mask;
+    impl_->t4_forward_curves(t, vi, sc, fut, mask);
+    const float fut_s = fut[0][s].item<float>();
+    const float mask_s = mask[0][s].item<float>();
+    float pred = (mask_s > 0.5f)
+        ? std::min(kT4ValMax, fut_s * kT4ValMax + static_cast<float>(s))
+        : kNegInf;
+
+    const uint32_t key = kBaseT4
+        + ((static_cast<uint32_t>(t) * kNumVariants + vi) * kUpperStates + sc) * kT4Out + s;
+    auto it = std::lower_bound(impl_->t4_patch_keys.begin(), impl_->t4_patch_keys.end(), key);
+    if (it != impl_->t4_patch_keys.end() && *it == key) {
+        const uint16_t pv = impl_->t4_patch_vals[it - impl_->t4_patch_keys.begin()];
+        pred = (pv == 0xFFFF) ? kNegInf : (static_cast<float>(pv) / 65534.0f * kT4ValMax);
+    }
+    return pred;
+}
+
+float DistilledDpBackend::middle_prob(Variant v, const int8_t Sc[3], int T) const {
+    const int t = std::clamp(T, 0, kNumTurns - 1);
+    const int sc = encode_middle(Sc[0], Sc[1], Sc[2]);
+    const size_t idx = (static_cast<size_t>(t) * kNumVariants + static_cast<int>(v)) * kMiddleStates + sc;
+    return impl_->mid_prob[idx];
+}
+
+float DistilledDpBackend::middle_ev(Variant v, const int8_t Sc[3], int T) const {
+    const int t = std::clamp(T, 0, kNumTurns - 1);
+    const int sc = encode_middle(Sc[0], Sc[1], Sc[2]);
+    const size_t idx = (static_cast<size_t>(t) * kNumVariants + static_cast<int>(v)) * kMiddleStates + sc;
+    return impl_->mid_ev[idx];
+}
+
+float DistilledDpBackend::lower_prob(Variant v, const int8_t Sc[5], int T) const {
+    const int t = std::clamp(T, 0, kNumTurns - 1);
+    const int sc = encode_lower(Sc);
+    const size_t idx = (static_cast<size_t>(t) * kNumVariants + static_cast<int>(v)) * kLowerStates + sc;
+    return impl_->low_prob[idx];
+}
+
+float DistilledDpBackend::lower_ev(Variant v, const int8_t Sc[5], int T) const {
+    const int t = std::clamp(T, 0, kNumTurns - 1);
+    const int sc = encode_lower(Sc);
+    const size_t idx = (static_cast<size_t>(t) * kNumVariants + static_cast<int>(v)) * kLowerStates + sc;
+    return impl_->low_ev[idx];
+}

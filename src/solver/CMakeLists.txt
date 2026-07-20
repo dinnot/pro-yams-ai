@@ -21,3 +21,13 @@ add_library(mc_solver STATIC
 )
 target_include_directories(mc_solver PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(mc_solver PUBLIC solver model eval heuristic ${TORCH_LIBRARIES})
+
+# Distilled DP-table backend (evaluates pro-yams's on-device MLP/quantized
+# artifacts live via libtorch) — kept out of `solver` itself so golden_gen
+# and other libtorch-free consumers of dp_tables.h are unaffected. Link this
+# only from tools that need the DPDistilledBackend implementation.
+add_library(dp_tables_distilled STATIC
+    dp_tables_distilled.cc
+)
+target_include_directories(dp_tables_distilled PUBLIC ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(dp_tables_distilled PUBLIC solver ${TORCH_LIBRARIES})

@@ -124,7 +124,7 @@ void apportion_turns(int T, int EU, int EM, int EL,
 template <typename Traits>
 float get_E_raw(int p, int col, int T, const BoardStateT<Traits>& board,
                 const GameContextT<Traits>& ctx, const DPTables& dp) {
-    if (dp.dp_t1.empty()) return 0.0f;
+    if (dp.dp_t1.empty() && !dp.distilled) return 0.0f;
 
     int8_t Sc_U[6], Sc_M[3], Sc_L[5];
     int EU, EM, EL;
@@ -148,7 +148,7 @@ float get_E_raw(int p, int col, int T, const BoardStateT<Traits>& board,
 template <typename Traits>
 float get_P_clean(int p, int col, int T, const BoardStateT<Traits>& board,
                   const GameContextT<Traits>& ctx, const DPTables& dp) {
-    if (dp.dp_t1.empty()) return 0.0f;
+    if (dp.dp_t1.empty() && !dp.distilled) return 0.0f;
     if (ctx.lower_has_scratch[p][col]) return 0.0f;
 
     int8_t Sc_U[6], Sc_M[3], Sc_L[5];
@@ -174,7 +174,7 @@ float get_P_clean(int p, int col, int T, const BoardStateT<Traits>& board,
 template <typename Traits>
 float get_E_raw_var(int p, int col, int T, const BoardStateT<Traits>& board,
                     const GameContextT<Traits>& ctx, const DPTables& dp) {
-    if (dp.dp_t1.empty()) return 0.0f;
+    if (dp.dp_t1.empty() && !dp.distilled) return 0.0f;
 
     int8_t Sc_U[6], Sc_M[3], Sc_L[5];
     int EU, EM, EL;

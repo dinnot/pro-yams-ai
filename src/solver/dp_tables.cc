@@ -301,6 +301,7 @@ static inline int clamp_int(int v, int lo, int hi) {
 
 float get_upper_prob(const DPTables& dp, Variant v, const int8_t Sc[6], int T, int R) {
     if (R <= 0) return 1.0f;  // target already met
+    if (dp.distilled) return dp.distilled->upper_prob(v, Sc, T, R);
     int sc = encode_upper(Sc);
     int t  = clamp_int(T, 0, kDPNumTurns - 1);
     int r  = clamp_int(R, 0, kDPUpperRMax);
@@ -308,6 +309,7 @@ float get_upper_prob(const DPTables& dp, Variant v, const int8_t Sc[6], int T, i
 }
 
 float get_upper_ev(const DPTables& dp, Variant v, const int8_t Sc[6], int T, int current_sum) {
+    if (dp.distilled) return dp.distilled->upper_ev(v, Sc, T, current_sum);
     int sc = encode_upper(Sc);
     int t  = clamp_int(T, 0, kDPNumTurns - 1);
     int s  = clamp_int(current_sum, 0, kDPUpperSumMax);
@@ -315,30 +317,35 @@ float get_upper_ev(const DPTables& dp, Variant v, const int8_t Sc[6], int T, int
 }
 
 float get_middle_prob(const DPTables& dp, Variant v, const int8_t Sc[3], int T) {
+    if (dp.distilled) return dp.distilled->middle_prob(v, Sc, T);
     int sc = encode_middle(Sc[0], Sc[1], Sc[2]);
     int t  = clamp_int(T, 0, kDPNumTurns - 1);
     return dp.dp_mid[dp_idx_mid(t, static_cast<int>(v), sc)].prob_no_scratch;
 }
 
 float get_middle_ev(const DPTables& dp, Variant v, const int8_t Sc[3], int T) {
+    if (dp.distilled) return dp.distilled->middle_ev(v, Sc, T);
     int sc = encode_middle(Sc[0], Sc[1], Sc[2]);
     int t  = clamp_int(T, 0, kDPNumTurns - 1);
     return dp.dp_mid[dp_idx_mid(t, static_cast<int>(v), sc)].expected_pts;
 }
 
 float get_lower_prob(const DPTables& dp, Variant v, const int8_t Sc[5], int T) {
+    if (dp.distilled) return dp.distilled->lower_prob(v, Sc, T);
     int sc = encode_lower(Sc);
     int t  = clamp_int(T, 0, kDPNumTurns - 1);
     return dp.dp_low[dp_idx_low(t, static_cast<int>(v), sc)].prob_no_scratch;
 }
 
 float get_lower_ev(const DPTables& dp, Variant v, const int8_t Sc[5], int T) {
+    if (dp.distilled) return dp.distilled->lower_ev(v, Sc, T);
     int sc = encode_lower(Sc);
     int t  = clamp_int(T, 0, kDPNumTurns - 1);
     return dp.dp_low[dp_idx_low(t, static_cast<int>(v), sc)].expected_pts;
 }
 
 float get_upper_ev_sq(const DPTables& dp, Variant v, const int8_t Sc[6], int T, int current_sum) {
+    if (dp.distilled) return 0.0f;  // variance not carried by the distilled backend
     int sc = encode_upper(Sc);
     int t  = clamp_int(T, 0, kDPNumTurns - 1);
     int s  = clamp_int(current_sum, 0, kDPUpperSumMax);
@@ -346,12 +353,14 @@ float get_upper_ev_sq(const DPTables& dp, Variant v, const int8_t Sc[6], int T, 
 }
 
 float get_middle_ev_sq(const DPTables& dp, Variant v, const int8_t Sc[3], int T) {
+    if (dp.distilled) return 0.0f;
     int sc = encode_middle(Sc[0], Sc[1], Sc[2]);
     int t  = clamp_int(T, 0, kDPNumTurns - 1);
     return dp.dp_mid[dp_idx_mid(t, static_cast<int>(v), sc)].expected_pts_sq;
 }
 
 float get_lower_ev_sq(const DPTables& dp, Variant v, const int8_t Sc[5], int T) {
+    if (dp.distilled) return 0.0f;
     int sc = encode_lower(Sc);
     int t  = clamp_int(T, 0, kDPNumTurns - 1);
     return dp.dp_low[dp_idx_low(t, static_cast<int>(v), sc)].expected_pts_sq;

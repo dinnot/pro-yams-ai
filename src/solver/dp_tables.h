@@ -136,6 +136,30 @@ struct DPVal {
     float expected_pts_sq;
 };
 
+// ---------------------------------------------------------------------------
+// DistilledBackend — optional alternate DP source: evaluates pro-yams's
+// distilled on-device artifacts (small MLP for upper P/EV, quantized tables
+// for middle/lower) on demand instead of reading the dense precomputed
+// arrays below. Pure abstract interface so dp_tables.h/.cc (part of the
+// libtorch-free `solver` library, linked by e.g. golden_gen) never needs a
+// libtorch dependency — the concrete implementation lives in a separate
+// opt-in module (src/solver/dp_tables_distilled.h/.cc) that consumers link
+// only if they want it (e.g. a latency-benchmark tool).
+//
+// No variance (ev_sq) support: the distilled bundle doesn't ship dp_t5 and
+// the NN tensor / solver_resolve path never queries it (only the heuristic
+// bot's get_E_raw_var does) -- get_*_ev_sq return 0 when a backend is set.
+// ---------------------------------------------------------------------------
+struct DPDistilledBackend {
+    virtual ~DPDistilledBackend() = default;
+    virtual float upper_prob (Variant v, const int8_t Sc[6], int T, int R) const = 0;
+    virtual float upper_ev   (Variant v, const int8_t Sc[6], int T, int current_sum) const = 0;
+    virtual float middle_prob(Variant v, const int8_t Sc[3], int T) const = 0;
+    virtual float middle_ev  (Variant v, const int8_t Sc[3], int T) const = 0;
+    virtual float lower_prob (Variant v, const int8_t Sc[5], int T) const = 0;
+    virtual float lower_ev   (Variant v, const int8_t Sc[5], int T) const = 0;
+};
+
 struct DPTables {
     // dp_t1[T][var][sc][R]   layout, R dim padded to kDPUpperRPad
     DPBuffer<float> dp_t1;
@@ -152,6 +176,13 @@ struct DPTables {
     // views above point into this region; declare it last so it outlives them
     // and on destruction is freed only after the views are released.
     std::unique_ptr<DPMmap> mapped;
+
+    // When set, the six get_*_prob/get_*_ev query functions below call
+    // through here instead of reading dp_t1/dp_t4/dp_mid/dp_low, which can
+    // then be left unallocated (this is where the distilled bundle's memory
+    // savings actually come from). nullptr (default) preserves the existing
+    // dense-array behaviour for every current caller.
+    std::unique_ptr<DPDistilledBackend> distilled;
 
     DPTables();
     ~DPTables();
