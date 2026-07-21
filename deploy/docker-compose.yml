@@ -7,6 +7,10 @@
 # Both default to distilled DP mode (fully self-contained, no mounts). To run a
 # pool in real mode (sub-ms/turn, 3.2 GB resident), set DP_MODE=real and
 # uncomment its volume mount of dp_v1.bin -- see the commented lines under yams-1v1.
+#
+# Heartbeat to the pro-yams backend's live-pool registry (T63) is optional --
+# uncomment BACKEND_URL (and ADVERTISE_ADDR if the backend isn't on this same
+# host) to enable it. See README.md's "Heartbeat" section.
 
 services:
   yams-1v1:
@@ -19,6 +23,8 @@ services:
       PORT: "50051"
       DP_MODE: "distilled"      # set to "real" to use the mounted dp_v1.bin below
       DEVICE: "cpu"
+      # BACKEND_URL: "http://127.0.0.1:3000"
+      # ADVERTISE_ADDR: "127.0.0.1:50051"
     ports:
       - "50051:50051"
     # For DP_MODE=real, mount the 3.2 GB cache (host path -> the DP_REAL_CACHE default):

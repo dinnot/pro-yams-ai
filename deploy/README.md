@@ -61,6 +61,22 @@ docker compose -f deploy/docker-compose.yml up --build   # 1v1:50051, 2v2:50052
 | `CHECKPOINT`             | `/app/models/weights/$VARIANT/best` (no `.model` suffix — the loader appends it) | `--checkpoint` |
 | `DP_DISTILLED_ARTIFACTS` | `/app/models/dp-features`              | `--dp-distilled-artifacts` |
 | `DP_REAL_CACHE`          | `/data/dp_v1.bin`                      | `--dp-real-cache` |
+| `BACKEND_URL`            | *(unset — heartbeat disabled)*         | `--backend-url` |
+| `INSTANCE_ID`            | `ADVERTISE_ADDR`'s value                | `--instance-id` |
+| `ADVERTISE_ADDR`         | `127.0.0.1:$PORT`                      | `--advertise-addr` |
+| `HEARTBEAT_INTERVAL_MS`  | `5000`                                 | `--heartbeat-interval-ms` |
+
+## Heartbeat (optional, T63/T64)
+
+If `BACKEND_URL` is set, `ai_server` POSTs `{instanceId, variant, endpoint, dpMode, device}`
+to `$BACKEND_URL/v1/ai/heartbeat` every `HEARTBEAT_INTERVAL_MS` (first one sent
+immediately on startup), so the `pro-yams` backend's live-pool registry (T63)
+can route traffic only to instances that are actually up — useful once you're
+running more than one instance (e.g. a VPS pool plus a GPU box with real DP
+tables). Leaving `BACKEND_URL` unset disables the heartbeat thread entirely;
+existing single-endpoint deployments are unaffected. `ADVERTISE_ADDR` must be
+the address *other hosts* dial, not the bind address — set it explicitly
+whenever the backend isn't on the same host as this instance.
 
 ## DP modes
 

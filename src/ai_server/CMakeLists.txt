@@ -27,4 +27,6 @@ target_link_libraries(ai_server PRIVATE
     -Wl,--start-group
     engine solver ai_server_lib dp_tables_distilled ai_proto
     -Wl,--end-group
+    httplib::httplib
+    nlohmann_json::nlohmann_json
 )

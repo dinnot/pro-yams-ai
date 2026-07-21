@@ -27,6 +27,7 @@
 #include <torch/torch.h>
 
 #include "ai_server/ai_service.h"
+#include "ai_server/heartbeat_sender.h"
 #include "engine/game_rules.h"
 #include "engine/game_traits.h"
 #include "model/model_config.h"
@@ -56,6 +57,13 @@ struct ServerArgs {
     std::string dp_mode = "real";
     std::string dp_real_cache = "cache/dp_tables/dp_v1.bin";
     std::string dp_distilled_artifacts = "/home/sorin/pro-yams/models/dp-features";
+
+    // T64 heartbeat (all optional -- omitting --backend-url disables the
+    // heartbeat thread entirely, so existing deployments are unaffected).
+    std::string backend_url;             // e.g. "http://127.0.0.1:3000"
+    std::string instance_id;             // default: derived from advertise_addr below
+    std::string advertise_addr;          // dialable host:port; default: "127.0.0.1:<port>"
+    int         heartbeat_interval_ms = 5000;
 };
 
 ServerArgs parse_args(int argc, char** argv) {
@@ -70,6 +78,10 @@ ServerArgs parse_args(int argc, char** argv) {
         else if (arg == "--dp-mode")                args.dp_mode = next();
         else if (arg == "--dp-real-cache")          args.dp_real_cache = next();
         else if (arg == "--dp-distilled-artifacts") args.dp_distilled_artifacts = next();
+        else if (arg == "--backend-url")            args.backend_url = next();
+        else if (arg == "--instance-id")            args.instance_id = next();
+        else if (arg == "--advertise-addr")         args.advertise_addr = next();
+        else if (arg == "--heartbeat-interval-ms")  args.heartbeat_interval_ms = std::stoi(next());
         else {
             std::cerr << "Unknown argument: " << arg << "\n";
             std::exit(1);
@@ -176,11 +188,33 @@ int run_variant(const ServerArgs& args) {
         server->Shutdown();
     });
 
+    // T64: optional heartbeat to the pro-yams backend's live-pool registry
+    // (T63). Only starts a thread if --backend-url was given; started here
+    // (after BuildAndStart succeeds) so we never advertise an instance that
+    // isn't actually serving yet.
+    HeartbeatConfig hb_config;
+    hb_config.backend_url = args.backend_url;
+    hb_config.variant = args.variant;
+    hb_config.dp_mode = args.dp_mode;
+    hb_config.device = device.is_cuda() ? "cuda" : "cpu";
+    hb_config.interval_ms = args.heartbeat_interval_ms;
+    hb_config.advertise_addr =
+        args.advertise_addr.empty() ? ("127.0.0.1:" + std::to_string(args.port)) : args.advertise_addr;
+    hb_config.instance_id = args.instance_id.empty() ? hb_config.advertise_addr : args.instance_id;
+    HeartbeatSender heartbeat(hb_config);
+    heartbeat.start();
+    if (!args.backend_url.empty()) {
+        std::cout << "Heartbeat: sending to " << args.backend_url << "/v1/ai/heartbeat every "
+                  << args.heartbeat_interval_ms << "ms as instance \"" << hb_config.instance_id
+                  << "\" (advertise " << hb_config.advertise_addr << ")\n";
+    }
+
     std::cout << "YamsAI server (" << args.variant << ") listening on " << address
               << " (dp-mode=" << args.dp_mode << ")\n";
     std::cout << "Press Ctrl+C to stop.\n";
     server->Wait();
     g_shutdown.store(true, std::memory_order_relaxed);  // in case Wait() returned another way
+    heartbeat.stop();
     shutdown_watcher.join();
     return 0;
 }

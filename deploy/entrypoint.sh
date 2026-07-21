@@ -11,6 +11,15 @@
 #                                      (default /app/models/weights/$VARIANT/best)
 #   DP_DISTILLED_ARTIFACTS distilled bundle dir           (default /app/models/dp-features)
 #   DP_REAL_CACHE          real dp_v1.bin path            (default /data/dp_v1.bin)
+#   BACKEND_URL            pro-yams backend base URL for T63's heartbeat
+#                          receiver, e.g. http://127.0.0.1:3000. Unset/empty
+#                          disables the heartbeat thread entirely (default).
+#   INSTANCE_ID            heartbeat instance identifier  (default: ADVERTISE_ADDR)
+#   ADVERTISE_ADDR         dialable host:port other hosts should use to reach
+#                          this instance's gRPC port (default 127.0.0.1:$PORT --
+#                          only correct for same-host backend+pool; set
+#                          explicitly for any other topology)
+#   HEARTBEAT_INTERVAL_MS  heartbeat send interval        (default 5000)
 #
 # For DP_MODE=real, bind-mount the 3.2 GB dp_v1.bin to DP_REAL_CACHE (e.g.
 #   -v /host/dp_v1.bin:/data/dp_v1.bin:ro). distilled mode needs no mount.
@@ -26,19 +35,32 @@ DEVICE="${DEVICE:-cpu}"
 CHECKPOINT="${CHECKPOINT:-/app/models/weights/${VARIANT}/best}"
 DP_DISTILLED_ARTIFACTS="${DP_DISTILLED_ARTIFACTS:-/app/models/dp-features}"
 DP_REAL_CACHE="${DP_REAL_CACHE:-/data/dp_v1.bin}"
+BACKEND_URL="${BACKEND_URL:-}"
+INSTANCE_ID="${INSTANCE_ID:-}"
+ADVERTISE_ADDR="${ADVERTISE_ADDR:-}"
+HEARTBEAT_INTERVAL_MS="${HEARTBEAT_INTERVAL_MS:-5000}"
 
 # CPU libtorch .so's shipped alongside the binary.
 export LD_LIBRARY_PATH="/app/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
-echo "Starting ai_server: variant=${VARIANT} port=${PORT} dp_mode=${DP_MODE} device=${DEVICE}"
+echo "Starting ai_server: variant=${VARIANT} port=${PORT} dp_mode=${DP_MODE} device=${DEVICE}" \
+     "backend_url=${BACKEND_URL:-<heartbeat disabled>}"
 
 # exec so SIGINT/SIGTERM reach the process directly (main.cc's graceful-shutdown
 # watcher relies on receiving the signal, not a shell wrapper swallowing it).
-exec /app/ai_server \
-    --variant "${VARIANT}" \
-    --port "${PORT}" \
-    --dp-mode "${DP_MODE}" \
-    --device "${DEVICE}" \
-    --checkpoint "${CHECKPOINT}" \
-    --dp-distilled-artifacts "${DP_DISTILLED_ARTIFACTS}" \
+args=(
+    --variant "${VARIANT}"
+    --port "${PORT}"
+    --dp-mode "${DP_MODE}"
+    --device "${DEVICE}"
+    --checkpoint "${CHECKPOINT}"
+    --dp-distilled-artifacts "${DP_DISTILLED_ARTIFACTS}"
     --dp-real-cache "${DP_REAL_CACHE}"
+)
+if [[ -n "${BACKEND_URL}" ]]; then
+    args+=(--backend-url "${BACKEND_URL}" --heartbeat-interval-ms "${HEARTBEAT_INTERVAL_MS}")
+    [[ -n "${INSTANCE_ID}" ]] && args+=(--instance-id "${INSTANCE_ID}")
+    [[ -n "${ADVERTISE_ADDR}" ]] && args+=(--advertise-addr "${ADVERTISE_ADDR}")
+fi
+
+exec /app/ai_server "${args[@]}"
