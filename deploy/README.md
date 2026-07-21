@@ -4,6 +4,10 @@ CPU-only Docker image for the AI inference server (Task 16, step 8). One image
 serves either variant; run two containers as the 1v1 and 2v2 pools the `pro-yams`
 backend points its `endpoints1v1` / `endpoints2v2` config at.
 
+> This file is the quick command reference. For the full guide — what it is, the
+> deployment decisions, running locally, and a step-by-step **VPS deployment**
+> (including networking/security) — see [`DEPLOYMENT.md`](DEPLOYMENT.md).
+
 ## Why CPU / Docker (not a static binary)
 
 A single self-contained binary isn't achievable: `ai_server` dynamically links
