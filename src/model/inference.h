@@ -43,6 +43,17 @@ public:
     /// The device this engine runs on.
     torch::Device device() const { return device_; }
 
+    /// The model's configured input width, captured at construction (NOT
+    /// updated by swap_model -- callers that rely on it assume architecture
+    /// stays fixed across swaps, true for every current caller). Needed by
+    /// callers that build a tensor wider than the model's own input_size
+    /// (older checkpoints predating a tensor-layout widening) and must slice
+    /// down to this width themselves before calling batch_inference --
+    /// the raw-pointer batch_inference(const float*, ...) overload reshapes
+    /// its buffer at this width directly, so passing a buffer packed at a
+    /// wider stride without slicing first silently misreads it.
+    int input_size() const { return input_size_; }
+
 private:
     std::shared_ptr<ProYamsNet> model_;
     torch::Device device_;

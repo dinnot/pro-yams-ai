@@ -4,3 +4,8 @@ logs/
 .git/
 *.o
 *.a
+# Large runtime data that must never enter the build context (the 3.2 GB DP
+# caches live here). Assets that DO get baked are staged into deploy/assets/
+# by deploy/stage-assets.sh, which is deliberately not ignored.
+cache/
+recorded_games/

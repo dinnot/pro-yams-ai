@@ -1,5 +1,31 @@
 cmake_minimum_required(VERSION 3.24)
-project(pro_yams_ai LANGUAGES CXX CUDA)
+
+# CUDA is declared as a project language for the default (local/GPU) build, but
+# there are no .cu/.cuh device sources in this tree -- libtorch's CUDA support
+# is entirely in its prebuilt .so's. So a CPU-only deploy build can drop the
+# CUDA language and avoid needing the nvcc toolchain at build time entirely
+# (see 16_ai_inference_server.md step 8 / deploy/Dockerfile). Default ON keeps
+# the local build byte-for-byte unchanged.
+option(ENABLE_CUDA_LANG "Enable the CUDA language toolchain (nvcc). OFF for CPU-only deploy builds." ON)
+if(ENABLE_CUDA_LANG)
+  project(pro_yams_ai LANGUAGES CXX CUDA)
+else()
+  project(pro_yams_ai LANGUAGES CXX)
+endif()
+
+# CPU libtorch ships the c10/cuda/*.h headers but not the CUDA toolkit headers
+# they #include, so any TU that pulls in c10/cuda/CUDAStream.h won't compile
+# against it. The only such code reachable from the ai_server build is
+# trainer.{h,cc}'s high-priority-training-stream optimization (guarded by this
+# macro). Defined only in the CUDA build, so that path is unchanged locally;
+# absent in the CPU deploy build, where the server never trains anyway.
+# (self_play/coordinator.cc also uses CUDA streams but is not an ai_server
+# dependency, so the CPU deploy build -- which builds only the ai_server target
+# -- never compiles it.)
+if(ENABLE_CUDA_LANG)
+  add_compile_definitions(PRO_YAMS_CUDA_STREAMS)
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -10,9 +36,20 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-set(CMAKE_CXX_FLAGS_RELEASE "-O3 -march=native -DNDEBUG")
+# -march=native bakes the build host's ISA into the binary, which SIGILLs on a
+# different (older) deploy CPU. DEPLOY_PORTABLE swaps in a portable baseline
+# (x86-64-v3 = Haswell/2013+, safe on any modern server) for images/artifacts
+# that must run off the build machine. Default OFF preserves local -march=native.
+option(DEPLOY_PORTABLE "Use a portable ISA baseline (-march=x86-64-v3) instead of -march=native." OFF)
+if(DEPLOY_PORTABLE)
+  set(PRO_YAMS_ARCH_FLAG "-march=x86-64-v3")
+else()
+  set(PRO_YAMS_ARCH_FLAG "-march=native")
+endif()
+
+set(CMAKE_CXX_FLAGS_RELEASE "-O3 ${PRO_YAMS_ARCH_FLAG} -DNDEBUG")
 set(CMAKE_CXX_FLAGS_DEBUG "-O0 -g -fsanitize=address,undefined")
-set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O2 -g -march=native -DNDEBUG")
+set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O2 -g ${PRO_YAMS_ARCH_FLAG} -DNDEBUG")
 
 # ---------------------------------------------------------------------------
 # libtorch integration
@@ -28,6 +65,7 @@ option(BUILD_TESTS "Build unit tests and benchmarks" ON)
 # ---------------------------------------------------------------------------
 # Subdirectories (libraries)
 # ---------------------------------------------------------------------------
+add_subdirectory(proto)
 add_subdirectory(src/engine)
 add_subdirectory(src/solver)
 add_subdirectory(src/model)
@@ -39,6 +77,7 @@ add_subdirectory(src/eval)
 add_subdirectory(src/ui)
 add_subdirectory(src/config)
 add_subdirectory(src/tools)
+add_subdirectory(src/ai_server)
 
 # ---------------------------------------------------------------------------
 # Main executable

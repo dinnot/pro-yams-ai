@@ -19,3 +19,5 @@ recorded_games/
 .agents/
 .codex/
 .antigravitycli/
+# Baked deploy assets staged from the sibling pro-yams repo (see deploy/stage-assets.sh)
+deploy/assets/

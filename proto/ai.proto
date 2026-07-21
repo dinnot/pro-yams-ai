@@ -1,0 +1,38 @@
+syntax = "proto3";
+
+package proyams.ai;
+
+enum Variant {
+  ONE_V_ONE = 0;
+  TWO_V_TWO = 1;
+}
+
+message ActionRequest {
+  Variant variant = 1;
+  repeated int32 cells = 2; // [player][col][row] flattened; -1 empty,0 scratch,1..100
+  repeated int32 coefficients = 3; // 6
+  int32 current_player = 4;
+  repeated int32 dice = 5; // 5, sorted
+  int32 rolls_left = 6; // 2|1|0
+  int32 difficulty = 7; // reserved; MVP ignores (single level, AI-1)
+}
+
+message Reroll {
+  uint32 hold_mask = 1;
+}
+
+message Place {
+  int32 column = 1;
+  int32 row = 2;
+}
+
+message ActionResponse {
+  oneof action {
+    Reroll reroll = 1; // bits over the SORTED dice sent in the request
+    Place place = 2; // { int32 column, int32 row }
+  }
+}
+
+service YamsAI {
+  rpc GetAction (ActionRequest) returns (ActionResponse);
+}

@@ -1,6 +1,7 @@
 # 16 — AI Inference Server (gRPC `YamsAI` service)
 
-**Status:** planning · not started
+**Status:** implemented (2026-07-20) — `ai_server` binary builds and runs; see
+§4.6 for what exists and what's still open.
 **Depends on:** existing engine/solver/model code in this repo (all present); `pro-yams`
 repo's `proto/ai.proto` contract (present) and `models/weights/*.model` checkpoints (present)
 **Companion docs:** `pro-yams/docs/pro-yams-design-doc.md` §5.3, §6.1–6.2, §12
@@ -411,6 +412,57 @@ defined yet (see `pro-yams/models/weights/README.md`). Load `best.model` only.
    an existing deploy pattern before inventing one), one image parameterized by
    variant, run as the "1v1 pool" / "2v2 pool" the `pro-yams` operator points backend
    config at.
+
+### 4.6 Implementation status (2026-07-20)
+
+Steps 1–6 above are **done and verified working**, including a real
+end-to-end smoke test against `pro-yams`'s shipped `best.model` checkpoints
+(both variants, both DP modes) with a throwaway gRPC client. Steps 7–8 are
+**not started** — deliberately deferred, see below.
+
+**New code:**
+- `proto/ai.proto` (vendored) + `proto/CMakeLists.txt` (protoc/grpc_cpp_plugin
+  codegen → `ai_proto` static lib). Toolchain gap from earlier in this doc is
+  resolved: `protoc`/`grpc_cpp_plugin`/`libgrpc++-dev` are installed on the
+  build machine (Ubuntu, apt, `gRPCConfig.cmake` present).
+- `src/ai_server/request_builder.{h,cc}` — `build_state_from_request<Traits>`:
+  validates the wire request (sizes, dice sorted+in-range, cell/coefficient
+  value ranges, current_player/rolls_left ranges) and reuses
+  `rebuild_context_from_board<Traits>` (already existed, already tested in
+  `tests/engine/context_rebuild_test.cc` — not reimplemented) for full
+  `GameContextT` reconstruction from the bare board.
+- `src/ai_server/decision_adapter.{h,cc}` — `decide_action<Traits>`: the §4.1
+  pipeline run exactly once (no reroll loop, unlike `eval::nn_play_turn`),
+  with the tensor prefix-slice fix for checkpoints predating the Group G
+  widening (added an `InferenceEngine::input_size()` accessor,
+  `src/model/inference.h`, to make this possible outside the engine itself).
+- `src/ai_server/ai_service.{h,cc}` — `YamsAIServiceImpl<Traits>::GetAction`:
+  variant-mismatch and validation failures map to
+  `grpc::Status(INVALID_ARGUMENT, ...)`; a request_count==0 board-already-full
+  edge case (§4.1's pipeline can't produce a placement from zero legal
+  cells) maps to `FAILED_PRECONDITION` rather than fabricating an action.
+- `src/ai_server/main.cc` (`ai_server` executable) — flags: `--variant`,
+  `--checkpoint`, `--port`, `--device`, `--dp-mode`, `--dp-real-cache`,
+  `--dp-distilled-artifacts`. Graceful shutdown needed a real fix during
+  testing: calling `grpc::Server::Shutdown()` directly from the `SIGINT`/
+  `SIGTERM` handler deadlocked against the main thread's `Server::Wait()`
+  (reproduced once, aborted via absl's own deadlock detector) — the handler
+  now only sets an atomic flag; a separate watcher thread polls it and calls
+  `Shutdown()` from a normal thread context.
+- `tests/ai_server/` — `request_builder_test.cc` (round-trip fidelity vs. real
+  incremental play, both variants, plus negative validation cases) and
+  `decision_adapter_test.cc` (dummy-mode `InferenceEngine`, both the
+  matching-width and narrower-checkpoint tensor-slice paths, a full greedy
+  playthrough to terminal). All 13 CTest suites pass, including this one.
+- `tools/check_proto_drift.sh` — diffs the vendored copy against a sibling
+  `pro-yams` checkout (or an explicit path), non-zero exit on drift.
+
+**Deliberately not done (steps 7–8, plus the doc's other open questions):**
+no load testing under concurrent traffic, no replica-pool support, no
+containerization/deployment packaging, no CI wiring for the drift-check
+script. These need real deployment context (target hardware, expected QPS,
+this repo's ops conventions) that wasn't available while building this —
+see §5.
 
 ## 5. Open questions
 

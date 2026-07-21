@@ -10,7 +10,9 @@
 #include <iostream>
 #include <fstream>
 
+#ifdef PRO_YAMS_CUDA_STREAMS
 #include <c10/cuda/CUDAGuard.h>
+#endif
 
 #include "engine/tensor.h"  // kTensorSize
 
@@ -31,10 +33,12 @@ ModelTrainer::ModelTrainer(const ModelConfig& config, torch::Device device)
     );
     learning_rate_ = config.learning_rate;
 
+#ifdef PRO_YAMS_CUDA_STREAMS
     if (device_.is_cuda()) {
         train_stream_ = c10::cuda::getStreamFromPool(
             /*isHighPriority=*/true, device_.index());
     }
+#endif
 }
 
 double ModelTrainer::train_step(const float* states, const double* targets,
@@ -42,10 +46,12 @@ double ModelTrainer::train_step(const float* states, const double* targets,
     assert(batch_size > 0);
     model_->train();
 
+#ifdef PRO_YAMS_CUDA_STREAMS
     std::optional<c10::cuda::CUDAStreamGuard> stream_guard;
     if (train_stream_.has_value()) {
         stream_guard.emplace(*train_stream_);
     }
+#endif
 
     // ---- Step 1: materialise the PREVIOUS step's loss. -------------------
     // .item() issues a D2H copy on train_stream_ and then synchronises the
@@ -174,10 +180,12 @@ void ModelTrainer::set_learning_rate(double lr) {
 
 double ModelTrainer::wait_until_step_complete() {
     if (has_pending_loss_) {
+#ifdef PRO_YAMS_CUDA_STREAMS
         std::optional<c10::cuda::CUDAStreamGuard> stream_guard;
         if (train_stream_.has_value()) {
             stream_guard.emplace(*train_stream_);
         }
+#endif
         last_finalized_loss_ = pending_loss_tensor_.item<double>();
         pending_loss_tensor_ = torch::Tensor();
         has_pending_loss_    = false;
@@ -264,8 +272,9 @@ static void load_model_weights_from_archive(torch::serialize::InputArchive& arch
         loaded = true;
     } catch (const c10::Error& first_err) {
         // Reload a fresh archive — the original may be partially consumed.
+        // CPU on read for the same device-portability reason as load_weights.
         torch::serialize::InputArchive legacy;
-        legacy.load_from(path + ".model");
+        legacy.load_from(path + ".model", torch::kCPU);
         try {
             torch::NoGradGuard no_grad;
             auto params = model.named_parameters();
@@ -379,7 +388,12 @@ void ModelTrainer::load_checkpoint(const std::string& path,
 void ModelTrainer::load_weights(const std::string& path) {
     wait_until_step_complete();
     torch::serialize::InputArchive archive;
-    archive.load_from(path + ".model");
+    // Map onto CPU on read: checkpoints saved on CUDA tag their tensors CUDA,
+    // which a CPU-only libtorch (the deploy build) can't materialize. Loading
+    // to CPU here and relying on model_->to(device_) below keeps checkpoints
+    // device-portable; on the CUDA build the result is identical (one extra
+    // host->device copy at load time).
+    archive.load_from(path + ".model", torch::kCPU);
 
     auto read_int64 = [&](const std::string& key, int64_t def) -> int64_t {
         try { torch::Tensor t; archive.read(key, t); return t.item<int64_t>(); }
@@ -396,7 +410,9 @@ ModelConfig ModelTrainer::config_from_checkpoint(const std::string& path) {
     ModelConfig cfg;  // sensible defaults
 
     torch::serialize::InputArchive archive;
-    archive.load_from(path + ".model");
+    // CPU on read so a CUDA-saved checkpoint's metadata tensors are readable
+    // under a CPU-only libtorch (see load_weights for the full rationale).
+    archive.load_from(path + ".model", torch::kCPU);
 
     auto read_int64 = [&](const std::string& key, int64_t def) -> int64_t {
         try { torch::Tensor t; archive.read(key, t); return t.item<int64_t>(); }

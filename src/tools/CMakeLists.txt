@@ -28,6 +28,14 @@ add_executable(onnx_export_dump onnx_export_dump.cc)
 target_link_libraries(onnx_export_dump PRIVATE model nlohmann_json::nlohmann_json)
 target_include_directories(onnx_export_dump PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
+# prob_tables_dump — T58 support data: dumps the fixed T=1 slice of
+# ProbabilityTables' compound arrays that tensor.cc's Group C feature reads,
+# as a small static lookup table for the TS port (avoids re-deriving the
+# underlying dice-roll combinatorics in TypeScript).
+add_executable(prob_tables_dump prob_tables_dump.cc)
+target_link_libraries(prob_tables_dump PRIVATE engine solver nlohmann_json::nlohmann_json)
+target_include_directories(prob_tables_dump PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
 # dp_distill_duel — one-off experiment tool: same NN checkpoint plays itself
 # with real vs. distilled DP tables to measure the resulting game-strength gap.
 add_executable(dp_distill_duel dp_distill_duel.cc)

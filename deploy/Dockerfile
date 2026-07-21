@@ -1,0 +1,107 @@
+# ============================================================================
+# ai_server (YamsAI gRPC inference server) -- CPU-only deploy image.
+# See 16_ai_inference_server.md step 8 and the deploy plan.
+#
+# CPU-only by design: §2.2 measured real-CPU at 888 us/turn (p99 2.3-8.4 ms),
+# ~40-90x under the 2 s per-call budget, and InferenceEngine serializes
+# inference behind a mutex -- so GPU buys nothing here while costing ~5.5 GB of
+# CUDA libs and a driver dependency. The repo's local CUDA build is untouched.
+#
+# Base MUST be ubuntu:26.04: the binary links the exact SONAMEs that release
+# ships -- absl 20260107, grpc 1.51, protobuf 3.21. A different base drifts them.
+#
+# Build (from repo root, after staging assets):
+#     deploy/stage-assets.sh
+#     docker build -f deploy/Dockerfile -t yams-ai:cpu .
+# ============================================================================
+
+# ---------------------------------------------------------------------------
+# Stage 1: builder
+# ---------------------------------------------------------------------------
+FROM ubuntu:26.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        cmake \
+        git \
+        curl \
+        ca-certificates \
+        unzip \
+        libgrpc++-dev \
+        libgrpc-dev \
+        protobuf-compiler-grpc \
+        libprotobuf-dev \
+        libabsl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# CPU libtorch (cxx11 ABI, shared-with-deps -- bundles its own MKL/OpenMP .so's).
+# Default: 2.7.1 stable CPU. The local build used 2.8.0 *nightly* (dev20250320),
+# which is long pruned from the download index and has no stable-release zip;
+# 2.7.1 is the newest stable libtorch published and is one minor behind, so its
+# C++ API and the checkpoint archive format both stay compatible with our
+# 2.8-nightly-saved .model files (verified by the image smoke test loading
+# best.model). Override for a different version:
+#     docker build --build-arg LIBTORCH_URL=... .
+ARG LIBTORCH_URL=https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-2.7.1%2Bcpu.zip
+RUN curl -fSL "${LIBTORCH_URL}" -o /tmp/libtorch.zip \
+    && unzip -q /tmp/libtorch.zip -d /opt \
+    && mv /opt/libtorch /opt/libtorch-cpu \
+    && rm /tmp/libtorch.zip
+
+WORKDIR /src
+COPY . /src
+
+# CPU-only, portable ISA, no CUDA toolchain, no tests. Build only ai_server.
+# CMAKE_POLICY_VERSION_MINIMUM=3.5: Ubuntu 26.04 ships CMake 4.2, which dropped
+# compatibility with cmake_minimum_required(<3.5); a FetchContent dep (yaml-cpp,
+# pulled transitively when the top-level lists configure every subdir) still
+# declares an ancient minimum. This is CMake's own suggested escape hatch.
+RUN cmake -B build-cpu -S . \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DENABLE_CUDA_LANG=OFF \
+        -DDEPLOY_PORTABLE=ON \
+        -DBUILD_TESTS=OFF \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+        -DCMAKE_PREFIX_PATH=/opt/libtorch-cpu \
+    && cmake --build build-cpu --target ai_server -j"$(nproc)"
+
+# ---------------------------------------------------------------------------
+# Stage 2: runtime
+# ---------------------------------------------------------------------------
+FROM ubuntu:26.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Runtime-only shared libs the binary links (apt resolves their transitive deps,
+# e.g. libgrpc29t64/libupb/libaddress_sorting come in with libgrpc++). Names
+# carry Ubuntu's t64 suffix; pinned to the 26.04 versions the binary was built
+# against. If a name drifts, apt fails loudly here -- adjust to match the base.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libgrpc++1.51t64 \
+        libprotobuf32t64 \
+        libabsl20260107 \
+        libgomp1 \
+        libstdc++6 \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Binary + CPU libtorch shared libs (resolved via LD_LIBRARY_PATH in entrypoint).
+COPY --from=builder /src/build-cpu/src/ai_server/ai_server /app/ai_server
+COPY --from=builder /opt/libtorch-cpu/lib/*.so* /app/lib/
+
+# Baked runtime data (staged by deploy/stage-assets.sh into deploy/assets/).
+# best.model per variant (1.5 MB) + the 41 MB distilled DP bundle. The 3.2 GB
+# real dp_v1.bin is NOT baked -- real mode bind-mounts it at /data (see compose).
+COPY deploy/assets/weights/    /app/models/weights/
+COPY deploy/assets/dp-features/ /app/models/dp-features/
+
+COPY deploy/entrypoint.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh
+
+# 1v1 pool default; override PORT/VARIANT per container (see entrypoint/compose).
+EXPOSE 50051
+ENTRYPOINT ["/app/entrypoint.sh"]

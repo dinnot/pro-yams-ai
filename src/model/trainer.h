@@ -5,7 +5,9 @@
 #include <optional>
 #include <string>
 #include <torch/torch.h>
+#ifdef PRO_YAMS_CUDA_STREAMS
 #include <c10/cuda/CUDAStream.h>
+#endif
 #include "model/pro_yams_net.h"
 #include "model/inference.h"
 
@@ -113,7 +115,9 @@ private:
     // High-priority CUDA stream reserved for training so train kernels are
     // scheduled ahead of inference batches that share the GPU. Inference
     // coordinators use normal-priority pool streams (see coordinator.cc).
+#ifdef PRO_YAMS_CUDA_STREAMS
     std::optional<c10::cuda::CUDAStream> train_stream_;
+#endif
 
     // Pinned-memory staging buffers, reused across train_step calls. Pinned
     // memory enables async CPU→GPU transfer (non_blocking=true), so the
