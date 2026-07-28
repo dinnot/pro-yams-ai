@@ -240,10 +240,19 @@ Choose one:
 
 ### 4.6 Connecting the backend
 
-Point the `pro-yams` backend's pool config at the running endpoints
-(`endpoints1v1` → `…:50051`, `endpoints2v2` → `…:50052`). The exact env-var names
-aren't fixed in `pro-yams` yet (`16_ai_inference_server.md` §5) — confirm with
-the backend operator before hardcoding them.
+There is nothing to configure on the backend side. Each instance **registers
+itself**: set `BACKEND_URL` (and `ADVERTISE_ADDR`, if the backend isn't on this
+host) and `ai_server` POSTs to `$BACKEND_URL/v1/ai/heartbeat`, which puts it in
+the backend's pool. See [`README.md`](README.md)'s "Heartbeat" section for the
+interval/staleness pairing — those two numbers must move together.
+
+The backend has no static endpoint list to fall back on, so an instance that
+never heartbeats is invisible to it.
+
+> **Running the actual proyams.com deployment?** See
+> [`VPS-RUNBOOK.md`](VPS-RUNBOOK.md) for the concrete procedure — what runs
+> where, the image update/rollback steps, the verification checklist, and the
+> gotchas. This section is the general case.
 
 ---
 
