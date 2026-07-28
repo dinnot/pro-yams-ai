@@ -64,19 +64,40 @@ docker compose -f deploy/docker-compose.yml up --build   # 1v1:50051, 2v2:50052
 | `BACKEND_URL`            | *(unset — heartbeat disabled)*         | `--backend-url` |
 | `INSTANCE_ID`            | `ADVERTISE_ADDR`'s value                | `--instance-id` |
 | `ADVERTISE_ADDR`         | `127.0.0.1:$PORT`                      | `--advertise-addr` |
-| `HEARTBEAT_INTERVAL_MS`  | `5000`                                 | `--heartbeat-interval-ms` |
+| `HEARTBEAT_INTERVAL_MS`  | `300000` (5 min)                       | `--heartbeat-interval-ms` |
+| `HEARTBEAT_RETRY_BASE_MS`| `15000`                                | `--heartbeat-retry-base-ms` |
 
 ## Heartbeat (optional, T63/T64)
 
 If `BACKEND_URL` is set, `ai_server` POSTs `{instanceId, variant, endpoint, dpMode, device}`
 to `$BACKEND_URL/v1/ai/heartbeat` every `HEARTBEAT_INTERVAL_MS` (first one sent
 immediately on startup), so the `pro-yams` backend's live-pool registry (T63)
-can route traffic only to instances that are actually up — useful once you're
-running more than one instance (e.g. a VPS pool plus a GPU box with real DP
-tables). Leaving `BACKEND_URL` unset disables the heartbeat thread entirely;
-existing single-endpoint deployments are unaffected. `ADVERTISE_ADDR` must be
-the address *other hosts* dial, not the bind address — set it explicitly
-whenever the backend isn't on the same host as this instance.
+knows this instance exists and how to dial it — useful once you're running more
+than one instance (e.g. a VPS pool plus a GPU box with real DP tables). Leaving
+`BACKEND_URL` unset disables the heartbeat thread entirely; existing
+single-endpoint deployments are unaffected. `ADVERTISE_ADDR` must be the address
+*other hosts* dial, not the bind address — set it explicitly whenever the
+backend isn't on the same host as this instance.
+
+**The heartbeat is registration, not liveness.** Failure detection belongs on
+the gRPC path, where the backend's per-endpoint circuit breaker sees real call
+failures immediately and fails over to another instance. A heartbeat can only
+offer a second, weaker opinion about the same question — and when it travels a
+different path from the gRPC traffic (public HTTPS vs. an SSH tunnel), the two
+opinions disagree exactly when it matters. So the interval is a slow lease
+renewal, and two numbers must move together:
+
+- `HEARTBEAT_INTERVAL_MS` here (default 5 min)
+- `AI_POOL_STALENESS_MS` in the backend (default 3× that = 15 min)
+
+Set the staleness window to at least 3× the interval, or instances will be
+evicted between beats and the pool will sit empty.
+
+Retry shape is deliberately inverted: the steady interval is the *ceiling*, not
+the floor. A failed heartbeat means eviction is approaching, so the sender
+retries after `HEARTBEAT_RETRY_BASE_MS` (15 s) and doubles up to the steady
+interval — quick recovery from a blip, no hammering during a long outage.
+Failures are logged on the first attempt and every 10th thereafter.
 
 ## DP modes
 
