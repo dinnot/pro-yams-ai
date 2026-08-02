@@ -27,22 +27,22 @@ TEST(ModelTest, ParameterCount_DefaultConfig) {
     for (const auto& p : net.parameters()) {
         param_count += p.numel();
     }
-    EXPECT_EQ(param_count, 391169LL);
+    EXPECT_EQ(param_count, 390657LL);
 }
 
 TEST(ModelTest, CustomConfig_ParameterCount) {
-    // 2 hidden layers of width 128, architecture=mlp, input_size=1012 (latest 1v1)
+    // 2 hidden layers of width 128, architecture=mlp, input_size=1010 (latest 1v1)
     ModelConfig cfg;
     cfg.hidden_layers = 2;
     cfg.hidden_width  = 128;
-    // Projection: 1012*128 + 128                            = 129,664
+    // Projection: 1010*128 + 128                            = 129,408
     // Hidden 1: 128*128+128                                 =  16,512
     // Output:  128*1 + 1                                    =     129
-    // Total:                                                = 146,305
+    // Total:                                                = 146,049
     ProYamsNet net(cfg);
     int64_t param_count = 0;
     for (const auto& p : net.parameters()) param_count += p.numel();
-    EXPECT_EQ(param_count, 146305LL);
+    EXPECT_EQ(param_count, 146049LL);
 }
 
 // ---------------------------------------------------------------------------

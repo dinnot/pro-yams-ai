@@ -186,10 +186,6 @@ struct PCData {
     float p_one[13]; // kNumRows
     float grp_E[18];
     float grp_F[15];
-    // Var(raw column score) at the T_min horizon. Not emitted per column —
-    // Group E's 5-threshold survival sample already carries most of the
-    // per-column spread. It exists only to be aggregated into Group H.
-    float var_raw;
 };
 
 template <typename Traits>
@@ -323,17 +319,6 @@ static void compute_pc_data(const BoardStateT<Traits>& board,
         }
     }
 
-    // Group H input: Var(raw) at the T_min horizon, matching the tier P_clean
-    // uses. get_E_raw_var reads the second-moment tables (dp_t5 for the upper
-    // section, DPVal::expected_pts_sq for mid/low). NOTE: every get_*_ev_sq
-    // returns 0 when a distilled backend is set, so this is 0 on the on-device
-    // path until t5 is distilled and DPDistilledBackend gains the three _sq
-    // methods. Training against the dense tables and serving against the
-    // distilled ones would be silent train/serve skew — see dp_t5_probe.
-    d.var_raw = dp_ready
-        ? get_E_raw_var<Traits>(p, col, T_min, board, ctx, dp)
-        : 0.0f;
-
     int filled_score = 0;
     for (int r = 6; r <= 12; ++r) {
         int8_t cv = board.cells[p][col][r];
@@ -393,11 +378,6 @@ static void write_tensor_from_pc(const BoardStateT<Traits>& board, int player,
     // across all pairings is later emitted in Group D as a team aggregate.
     long long total_duel_now = 0;
     double    total_duel_E = 0.0;
-    // Variance of the total duel margin. Each column contributes
-    // (Var_me + Var_opp) * (coeff * crush)^2 — the two sheets are scored
-    // independently, so their variances add before the column multiplier
-    // squares them. Correlation via the Golden Rule is ignored.
-    double    total_duel_var = 0.0;
     for (int pi = 0; pi < Traits::kNumPairings; ++pi) {
         const int t0_ci = Traits::kCanonicalPairingT0[pi];
         const int t1_ci = Traits::kCanonicalPairingT1[pi];
@@ -439,11 +419,6 @@ static void write_tensor_from_pc(const BoardStateT<Traits>& board, int player,
                 coeff, active_crush_E);
             out[idx++] = std::tanh(static_cast<float>(margin_E / 15000.0));
             total_duel_E += margin_E;
-
-            const double mult = static_cast<double>(coeff) * active_crush_E;
-            total_duel_var += (static_cast<double>(pc[t0_ci][col].var_raw) +
-                               static_cast<double>(pc[t1_ci][col].var_raw))
-                              * mult * mult;
 
             out[idx++] = static_cast<float>(crush_my   - crush_opp)   / 5.0f;
             out[idx++] = static_cast<float>(crush_my_E - crush_opp_E) / 5.0f;
@@ -564,12 +539,9 @@ static void write_tensor_from_pc(const BoardStateT<Traits>& board, int player,
     // Both restrict to true opponents via are_teammates (so 1v1 collapses to the
     // single opponent) and read only board cells + team structure, preserving
     // the canonical-view rotational invariance.
-    static_assert(Traits::kTensorSizeV2 ==
+    static_assert(Traits::kTensorSize ==
                   Traits::kTensorSizeV1 + Traits::kGroupGSize,
                   "Group G size must account for the full V2 tensor tail");
-    static_assert(Traits::kTensorSize ==
-                  Traits::kTensorSizeV2 + Traits::kGroupHSize,
-                  "Group H size must account for the full V3 tensor tail");
     static_assert(Traits::kGroupGSize == 2 * Traits::kNumPlayers * kNumColumns,
                   "Group G is 2 features per (player, column)");
     for (int ci = 0; ci < Traits::kNumPlayers; ++ci) {
@@ -612,29 +584,6 @@ static void write_tensor_from_pc(const BoardStateT<Traits>& board, int player,
             out[idx++] = g0;
             out[idx++] = g1;
         }
-    }
-
-    // Group H (tensor V3) — global risk pair, appended last so V1 and V2 both
-    // stay byte-exact prefixes.
-    //
-    //   H0 — sigma_total: spread of the final duel margin, squashed. Every
-    //        other value-bearing feature in the tensor is an expectation; this
-    //        is the only measure of dispersion, and without it the net can
-    //        only represent a risk-NEUTRAL policy.
-    //   H1 — z = margin_E / sigma_total: how many sigmas ahead/behind my team
-    //        is with this much game left. Since the duel is won on the SIGN of
-    //        the summed margin, this is the decision variable for risk-taking
-    //        — down 2 sigma with two columns open, you should be swinging at
-    //        the high-coefficient column.
-    //
-    // Two scalars for both variants: Group D's margin totals are already
-    // my-team aggregates over every canonical pairing.
-    static_assert(Traits::kGroupHSize == 2, "Group H is a 2-scalar global pair");
-    {
-        const double sigma = std::sqrt(std::max(0.0, total_duel_var));
-        out[idx++] = std::tanh(static_cast<float>(sigma / 10000.0));
-        const double z = (sigma > 1.0) ? (total_duel_E / sigma) : 0.0;
-        out[idx++] = std::tanh(static_cast<float>(z / 3.0));
     }
 
     assert(idx == Traits::kTensorSize);

@@ -23,7 +23,7 @@
 //
 // Usage:
 //   feature_ablation --checkpoint checkpoints/.../checkpoint_step_50000 \
-//                    --buffer /tmp/v3.buffer --range 986:1012
+//                    --buffer /tmp/v2.buffer --range 986:1010
 // ===========================================================================
 
 #include <algorithm>
@@ -57,6 +57,7 @@ struct Data {
     int width = 0;
     int64_t n = 0;
     std::vector<float> states;
+    std::vector<double> targets;
 };
 
 // Same stride-derived width recovery as capacity_probe: a .buffer's record
@@ -94,12 +95,16 @@ Data load_states(const std::string& path, int64_t max_samples) {
     d.width = width;
     d.n = n;
     d.states.resize(static_cast<size_t>(n) * static_cast<size_t>(width));
+    d.targets.resize(static_cast<size_t>(n));
+    const int64_t toff = align_up(static_cast<int64_t>(width) * 4, 8);
     std::vector<char> buf(static_cast<size_t>(stride));
     for (int64_t i = 0; i < n; ++i) {
         f.read(buf.data(), stride);
         if (!f) throw std::runtime_error("truncated buffer");
         std::memcpy(d.states.data() + i * width, buf.data(),
                     static_cast<size_t>(width) * sizeof(float));
+        double t = 0.0; std::memcpy(&t, buf.data() + toff, sizeof(double));
+        d.targets[static_cast<size_t>(i)] = t;
     }
     return d;
 }
@@ -142,7 +147,7 @@ int main(int argc, char** argv) {
     ProYamsNet& model = trainer.model_mut();
     model.eval();
 
-    if (lo < 0) { lo = Yams1v1::kTensorSizeV2; hi = Yams1v1::kTensorSize; }
+    if (lo < 0) { lo = Yams1v1::kTensorSizeV1; hi = Yams1v1::kTensorSize; }
     if (lo >= hi || hi > cfg.input_size) {
         std::cerr << "range " << lo << ":" << hi << " invalid for input_size "
                   << cfg.input_size << "\n";
@@ -187,6 +192,13 @@ int main(int argc, char** argv) {
     }
     std::cout << "ablation over " << d.n << " real afterstates from " << buffer << "\n";
 
+    // Bayes-floor check: for a CALIBRATED predictor, BCE == E[H(p_hat)]. If the
+    // measured BCE sits at E[H(p_hat)], the net is already at the best loss
+    // achievable *given its features*, and extra capacity cannot lower it --
+    // only a better representation can. A BCE materially above E[H(p_hat)]
+    // means residual model error remains, i.e. headroom.
+    double sum_bce = 0.0, sum_Hp = 0.0; int64_t nrows = 0;
+
     std::vector<double> deltas;
     deltas.reserve(static_cast<size_t>(d.n));
     const int64_t chunk = 8192;
@@ -199,9 +211,22 @@ int main(int argc, char** argv) {
         auto x0 = x.clone();
         x0.narrow(1, lo, hi - lo).zero_();
         auto ablated = model.forward(x0);
+        {
+            auto p = full.reshape({m}).clamp(1e-6, 1.0 - 1e-6);
+            auto y = torch::from_blob(d.targets.data() + base, {m}, torch::kFloat64)
+                         .to(torch::kFloat32);
+            sum_bce += (-(y * p.log() + (1 - y) * (1 - p).log())).sum().item<double>();
+            sum_Hp  += (-(p * p.log() + (1 - p) * (1 - p).log())).sum().item<double>();
+            nrows += m;
+        }
         auto diff = (full - ablated).abs().reshape({m});
         for (int64_t i = 0; i < m; ++i) deltas.push_back(diff[i].item<double>());
     }
+
+    std::cout << std::fixed << std::setprecision(5)
+              << "  measured BCE          " << (sum_bce / nrows) << "\n"
+              << "  E[H(p_hat)] (floor)   " << (sum_Hp / nrows) << "\n"
+              << "  headroom (BCE-floor)  " << ((sum_bce - sum_Hp) / nrows) << "\n\n";
 
     std::sort(deltas.begin(), deltas.end());
     auto q = [&](double p) { return deltas[static_cast<size_t>(p * (deltas.size() - 1))]; };

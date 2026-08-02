@@ -42,17 +42,10 @@ struct Yams1v1 {
     // older version reads the first tensor_size_for_version(version) columns.
     static constexpr int kTensorSizeV1 = 986;
     // Group G (V2): SS/LS interlock / poison-risk features, per-player × col × 2,
-    // appended after Group F. Placeholder zeros until the features land.
+    // appended after Group F.
     static constexpr int kGroupGSize   = 2 * kNumPlayers * 6;          // 24
     static constexpr int kTensorSizeV2 = kTensorSizeV1 + kGroupGSize;  // 1010
-    // Group H (V3): global risk pair {sigma_total, z = margin_E / sigma_total}.
-    // Two scalars, not per-player — Group E already samples the upper-section
-    // survival function at 5 thresholds, so per-column spread is largely
-    // recoverable; what is NOT recoverable is the cross-column aggregate, which
-    // needs a convolution over 6 columns x 2 sections x 2 players pushed
-    // through per-column coefficients and crush multipliers.
-    static constexpr int kGroupHSize   = 2;
-    static constexpr int kTensorSize   = kTensorSizeV2 + kGroupHSize;  // 1012
+    static constexpr int kTensorSize   = kTensorSizeV2;                // latest
     static constexpr int kNumPairings = 1;
 
     // Canonical pairings — index into canonical[ci] = (active + ci) % kNumPlayers.
@@ -86,10 +79,7 @@ struct Yams2v2 {
     // Group G (V2): SS/LS interlock / poison-risk, per-player × col × 2.
     static constexpr int kGroupGSize   = 2 * kNumPlayers * 6;          // 48
     static constexpr int kTensorSizeV2 = kTensorSizeV1 + kGroupGSize;  // 2174
-    // Group H (V3): global risk pair — see Yams1v1. Two scalars in both
-    // variants; the my-team margin already aggregates all four pairings.
-    static constexpr int kGroupHSize   = 2;
-    static constexpr int kTensorSize   = kTensorSizeV2 + kGroupHSize;  // 2176
+    static constexpr int kTensorSize   = kTensorSizeV2;                // latest
     static constexpr int kNumPairings = 4;
 
     // Canonical view (relative to active player): canonical[0]=Active,
@@ -129,14 +119,12 @@ static_assert(!Yams2v2::are_teammates(0, 1) && !Yams2v2::are_teammates(0, 3) &&
 // ---------------------------------------------------------------------------
 constexpr int kTensorVersionV1     = 1;   // original 986/2126 layout
 constexpr int kTensorVersionV2     = 2;   // + Group G (SS/LS interlock features)
-constexpr int kTensorVersionV3     = 3;   // + Group H (sigma_total, z)
-constexpr int kTensorVersionLatest = kTensorVersionV3;
+constexpr int kTensorVersionLatest = kTensorVersionV2;
 
 /// Number of leading columns occupied by `version`'s layout for this variant.
 /// Versions at/above the latest map to the full current size.
 template <typename Traits>
 constexpr int tensor_size_for_version(int version) {
-    if (version <= kTensorVersionV1) return Traits::kTensorSizeV1;
-    if (version == kTensorVersionV2) return Traits::kTensorSizeV2;
-    return Traits::kTensorSize;
+    return (version <= kTensorVersionV1) ? Traits::kTensorSizeV1
+                                         : Traits::kTensorSize;
 }

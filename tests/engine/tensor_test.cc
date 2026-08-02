@@ -57,10 +57,8 @@ TEST_F(TensorTest, V1LayoutOffsetsSumToV1Size) {
     EXPECT_EQ(kGroupAStart + kGroupASize + kGroupBSize + kGroupCSize
                 + kGroupDSize + kGroupESize + kGroupFSize,
               Yams1v1::kTensorSizeV1);
-    // V2 adds Group G; V3 (latest) appends Group H on top.
-    EXPECT_EQ(Yams1v1::kTensorSizeV2,
-              Yams1v1::kTensorSizeV1 + Yams1v1::kGroupGSize);
-    EXPECT_EQ(kTensorSize, Yams1v1::kTensorSizeV2 + Yams1v1::kGroupHSize);
+    // Latest adds Group G.
+    EXPECT_EQ(kTensorSize, Yams1v1::kTensorSizeV1 + Yams1v1::kGroupGSize);
 }
 
 // ---------------------------------------------------------------------------

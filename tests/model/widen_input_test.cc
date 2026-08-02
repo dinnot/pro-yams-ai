@@ -21,7 +21,7 @@
 namespace {
 
 constexpr int kOldInput = 986;   // V1
-constexpr int kNewInput = 1012;  // V3
+constexpr int kNewInput = 1010;  // V2 (Group G)
 
 ModelConfig make_cfg(int input_size) {
     ModelConfig cfg;
