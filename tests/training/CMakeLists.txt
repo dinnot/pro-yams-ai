@@ -3,6 +3,7 @@ add_executable(training_tests
     logging_test.cc
     training_loop_test.cc
     training_loop_2v2_test.cc
+    lr_backoff_test.cc
 )
 target_link_libraries(training_tests PRIVATE
     training eval model self_play solver engine

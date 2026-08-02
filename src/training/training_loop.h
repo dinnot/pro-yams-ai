@@ -103,8 +103,11 @@ private:
     double last_eval_win_rate_ = 0.0;
 
     // --- Learning-rate back-off state (see config.lr_backoff_*) ---
-    double lr_backoff_best_win_rate_  = -1.0;  // best eval win rate seen so far
-    int    lr_backoff_no_improve_     = 0;     // consecutive non-improving evals
+    double lr_backoff_best_win_rate_  = -1.0;  // best eval win rate seen (logging only)
+    int    lr_backoff_no_improve_     = 0;     // consecutive non-improving windows
+    // Trailing eval win rates, newest last, capped at 2*kLrBackoffWindow. The
+    // plateau test compares the newer half's mean against the older half's.
+    std::vector<double> lr_backoff_history_;
 
     static constexpr int kMaxCollectBatch = 512;
     Instance* collect_buf_[kMaxCollectBatch];

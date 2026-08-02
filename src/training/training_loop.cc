@@ -533,19 +533,34 @@ void TrainingLoopT<Traits>::maybe_evaluate() {
 // ---------------------------------------------------------------------------
 // maybe_backoff_learning_rate — ReduceLROnPlateau on the eval NN win rate.
 //
-// A new best win rate resets the non-improvement streak. Otherwise the streak
-// grows; once it reaches kLrBackoffPatience consecutive non-improving evals the
-// Adam learning rate is multiplied by lr_backoff_factor (clamped at
-// lr_backoff_min_lr) and the streak resets. Once the LR floor is hit further
-// reductions are skipped, so the counter is left reset to avoid log spam.
+// Plateau test: average the most recent kLrBackoffWindow evals and compare
+// against the average of the kLrBackoffWindow evals before them. The run counts
+// as improving when the newer mean exceeds the older by more than
+// kLrBackoffNoiseZ standard errors of their difference; otherwise the
+// non-improvement streak grows. At kLrBackoffPatience consecutive
+// non-improving windows the Adam learning rate is multiplied by
+// lr_backoff_factor (clamped at lr_backoff_min_lr) and the streak resets. Once
+// the LR floor is hit further reductions are skipped, so the counter is left
+// reset to avoid log spam.
+//
+// This deliberately does NOT compare against the best win rate ever seen — see
+// kLrBackoffWindow in training_config.h for why that ratchet fires on noise.
 // ---------------------------------------------------------------------------
 template <typename Traits>
 void TrainingLoopT<Traits>::maybe_backoff_learning_rate(double win_rate) {
     if (!config_.lr_backoff_enabled) return;
 
-    if (win_rate > lr_backoff_best_win_rate_) {
-        lr_backoff_best_win_rate_ = win_rate;
-        lr_backoff_no_improve_    = 0;
+    // Tracked for the log column only; no longer drives the decision.
+    if (win_rate > lr_backoff_best_win_rate_) lr_backoff_best_win_rate_ = win_rate;
+
+    lr_backoff_history_.push_back(win_rate);
+    const size_t kSpan = 2 * static_cast<size_t>(kLrBackoffWindow);
+    if (lr_backoff_history_.size() > kSpan) {
+        lr_backoff_history_.erase(lr_backoff_history_.begin());
+    }
+
+    if (lr_backoff_improving(lr_backoff_history_, config_.eval_games)) {
+        lr_backoff_no_improve_ = 0;  // genuine, statistically visible progress
         return;
     }
 
