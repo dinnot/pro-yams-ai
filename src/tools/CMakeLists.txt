@@ -42,6 +42,25 @@ add_executable(dp_distill_duel dp_distill_duel.cc)
 target_link_libraries(dp_distill_duel PRIVATE eval model solver engine ${TORCH_LIBRARIES})
 target_include_directories(dp_distill_duel PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
+# capacity_probe — one-off experiment tool: freezes a replay-buffer snapshot
+# into a stationary supervised dataset and trains several hidden widths on it
+# with an identical batch sequence, to separate "the net is capacity-bound"
+# from "self-play loss is flat because the target keeps moving". Needs only the
+# model library — it never runs self-play and never writes a checkpoint, so it
+# cannot perturb a training run in progress.
+add_executable(capacity_probe capacity_probe.cc)
+target_link_libraries(capacity_probe PRIVATE model ${TORCH_LIBRARIES})
+target_include_directories(capacity_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+# selfplay_buffer_gen — companion to capacity_probe: replays an older checkpoint
+# (prefix-sliced input, via versioned_nn_play_turn) while recording afterstate
+# tensors at the CURRENT layout, so a newly-added feature group can be priced on
+# on-distribution states. Same engine-before-solver link order as
+# dp_latency_bench — engine/tensor.cc calls into solver/dp_eval.cc.
+add_executable(selfplay_buffer_gen selfplay_buffer_gen.cc)
+target_link_libraries(selfplay_buffer_gen PRIVATE eval engine solver model ${TORCH_LIBRARIES})
+target_include_directories(selfplay_buffer_gen PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
 # dp_latency_bench — one-off experiment tool: per-turn wall-clock latency of
 # real dense DP tables vs. the distilled backend evaluated live, CPU vs GPU.
 add_executable(dp_latency_bench dp_latency_bench.cc)
@@ -51,3 +70,10 @@ add_executable(dp_latency_bench dp_latency_bench.cc)
 # ld resolves static-archive cross-references in a single left-to-right pass.
 target_link_libraries(dp_latency_bench PRIVATE dp_tables_distilled engine solver model ${TORCH_LIBRARIES})
 target_include_directories(dp_latency_bench PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+# dp_t5_probe — one-off experiment tool: samples the dense upper-variance table
+# (dp_t5) so its compressibility can be assessed offline, before committing to a
+# distillation pipeline + DPDistilledBackend interface change for it.
+add_executable(dp_t5_probe dp_t5_probe.cc)
+target_link_libraries(dp_t5_probe PRIVATE engine heuristic solver)
+target_include_directories(dp_t5_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
