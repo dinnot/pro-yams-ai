@@ -12,7 +12,7 @@
 // into a flat float array.  No libtorch dependency — produces raw floats that
 // the model library wraps into torch::Tensor.
 //
-// Layout (1v1 sizes shown; V1 prefix = 986, latest = 1010):
+// Layout (1v1 sizes shown; V1 prefix = 986, V2 = 1010, latest = 1012):
 //   Group A (312): per-player × per-column × per-row cell values (2 per cell)
 //   Group B (108): per-player × per-column derived + my-perspective duel features
 //   Group C (156): per-player × per-column × per-row 1-turn non-scratch probability
@@ -22,6 +22,9 @@
 //   --- end of V1 prefix (kTensorSizeV1) ---
 //   Group G  (24): per-player × per-column × {SS/LS poison: defensive, offensive}
 //                  (tensor V2; appended so V1 stays a byte-exact prefix)
+//   --- end of V2 prefix (kTensorSizeV2) ---
+//   Group H   (2): global {sigma_total, z = margin_E / sigma_total}
+//                  (tensor V3; the only dispersion features in the tensor)
 // ---------------------------------------------------------------------------
 
 /// 1v1 backward-compat alias — equals Yams1v1::kTensorSize. Remove at end of

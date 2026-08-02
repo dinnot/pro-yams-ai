@@ -188,20 +188,26 @@ TEST(TensorTraits, Yams1v1_TensorSizes) {
     // V1 layout (frozen) is the prefix; Group G is appended for V2.
     EXPECT_EQ(Yams1v1::kTensorSizeV1, 986);
     EXPECT_EQ(Yams1v1::kGroupGSize, 24);          // 2 * 2 players * 6 cols
-    EXPECT_EQ(Yams1v1::kTensorSize, 986 + 24);    // latest = 1010
+    EXPECT_EQ(Yams1v1::kTensorSizeV2, 986 + 24);        // V2 = 1010
+    EXPECT_EQ(Yams1v1::kGroupHSize, 2);                 // {sigma_total, z}
+    EXPECT_EQ(Yams1v1::kTensorSize, 986 + 24 + 2);      // latest = 1012
     EXPECT_EQ(Yams1v1::kNumPairings, 1);
     EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionV1), 986);
-    EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionLatest), 1010);
+    EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionV2), 1010);
+    EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionLatest), 1012);
 }
 
 TEST(TensorTraits, Yams2v2_TensorSizes) {
     // V1: 624 (A) + 48 (B.1) + 336 (B.2) + 312 (C) + 14 (D) + 432 (E) + 360 (F)
     EXPECT_EQ(Yams2v2::kTensorSizeV1, 2126);
     EXPECT_EQ(Yams2v2::kGroupGSize, 48);          // 2 * 4 players * 6 cols
-    EXPECT_EQ(Yams2v2::kTensorSize, 2126 + 48);   // latest = 2174
+    EXPECT_EQ(Yams2v2::kTensorSizeV2, 2126 + 48);       // V2 = 2174
+    EXPECT_EQ(Yams2v2::kGroupHSize, 2);                 // global pair, both variants
+    EXPECT_EQ(Yams2v2::kTensorSize, 2126 + 48 + 2);     // latest = 2176
     EXPECT_EQ(Yams2v2::kNumPairings, 4);
     EXPECT_EQ(tensor_size_for_version<Yams2v2>(kTensorVersionV1), 2126);
-    EXPECT_EQ(tensor_size_for_version<Yams2v2>(kTensorVersionLatest), 2174);
+    EXPECT_EQ(tensor_size_for_version<Yams2v2>(kTensorVersionV2), 2174);
+    EXPECT_EQ(tensor_size_for_version<Yams2v2>(kTensorVersionLatest), 2176);
 }
 
 // Group G (V2) SS/LS interlock poison features. Built on an otherwise-empty
