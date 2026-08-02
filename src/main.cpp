@@ -193,6 +193,12 @@ static int mode_eval(AppConfig cfg) {
             ModelTrainer::config_from_checkpoint(cfg.checkpoint_path);
         cfg.training.model.game_variant = ckpt_cfg.game_variant;
         cfg.training.model.input_size   = ckpt_cfg.input_size;
+        // Also adopt the checkpoint's tensor layout version. Without this the
+        // model is built at the build's LATEST version while the checkpoint
+        // carries an older one, and load_checkpoint's version guard rejects it
+        // — even though evaluating an older net is well-defined: nn_play_turn
+        // slices the generated tensor to the model's own input_size.
+        cfg.training.model.tensor_version  = ckpt_cfg.tensor_version;
         cfg.training.model.hidden_layers   = ckpt_cfg.hidden_layers;
         cfg.training.model.hidden_width    = ckpt_cfg.hidden_width;
         cfg.training.model.output_activation = ckpt_cfg.output_activation;

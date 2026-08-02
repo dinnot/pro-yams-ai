@@ -71,7 +71,19 @@ void nn_play_turn(ProYamsNet& model, torch::Device device,
             tensor_buffer.data(),
             {buffers.request_count, Traits::kTensorSize},
             torch::kFloat32
-        ).to(device);
+        );
+        // Append-only tensor versioning: a checkpoint trained on an older
+        // layout consumes only the leading tensor_size_for_version(v) columns,
+        // which are byte-identical to the tensor it was trained on. Slicing to
+        // the model's own input_size lets a V1 (986) net play against a V3
+        // (1012) net on the same generated tensor -- without this, mixing
+        // versions is impossible and the whole point of an append-only layout
+        // is lost. No-op (and no copy) when the model is at the current width.
+        const int in = model.config().input_size;
+        if (in > 0 && in < Traits::kTensorSize) {
+            input = input.slice(/*dim=*/1, /*start=*/0, /*end=*/in).contiguous();
+        }
+        input = input.to(device);
         auto output = model.forward(input).to(torch::kCPU).contiguous();
         const float* ptr = output.template data_ptr<float>();
         for (int i = 0; i < buffers.request_count; ++i) {

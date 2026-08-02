@@ -181,12 +181,25 @@ bool TournamentManagerT<Traits>::start_tournament(
         }
         try {
             ModelConfig cfg = ModelTrainer::config_from_checkpoint(p.path);
-            if (cfg.input_size != Traits::kTensorSize) {
+            // Append-only versioning means an OLDER checkpoint is fine: it
+            // reads the leading columns, which are byte-identical to the
+            // tensor it trained on (nn_play_turn slices to the model's own
+            // input_size). Being able to mix versions is exactly what makes a
+            // cross-version round-robin possible. Only reject widths this build
+            // cannot produce: anything wider (a newer layout than this binary
+            // knows) or a width matching no known version.
+            const bool known_width =
+                cfg.input_size == Traits::kTensorSizeV1 ||
+                cfg.input_size == Traits::kTensorSizeV2 ||
+                cfg.input_size == Traits::kTensorSize;
+            if (!known_width || cfg.input_size > Traits::kTensorSize) {
                 out_error = "checkpoint '" + p.path + "' has input_size=" +
                             std::to_string(cfg.input_size) +
-                            " but this tournament expects input_size=" +
-                            std::to_string(Traits::kTensorSize) +
-                            " — incompatible variant.";
+                            " which is not a tensor layout this build can feed"
+                            " (current is " + std::to_string(Traits::kTensorSize) +
+                            "; older " + std::to_string(Traits::kTensorSizeV1) +
+                            "/" + std::to_string(Traits::kTensorSizeV2) +
+                            " are accepted via prefix slicing).";
                 return false;
             }
             ModelTrainer trainer(cfg, device_);

@@ -77,3 +77,12 @@ target_include_directories(dp_latency_bench PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_executable(dp_t5_probe dp_t5_probe.cc)
 target_link_libraries(dp_t5_probe PRIVATE engine heuristic solver)
 target_include_directories(dp_t5_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+# feature_ablation — one-off experiment tool: is a tensor feature group actually
+# being used? Reports learned weight magnitude for the group's input columns and
+# the shift in predicted win probability when the group is zeroed on real
+# afterstates. Meaningful because an append-only warm start begins with those
+# columns weighted exactly zero.
+add_executable(feature_ablation feature_ablation.cc)
+target_link_libraries(feature_ablation PRIVATE model engine ${TORCH_LIBRARIES})
+target_include_directories(feature_ablation PRIVATE ${CMAKE_SOURCE_DIR}/src)
