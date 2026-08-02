@@ -1,0 +1,78 @@
+# Run B, stage 1 — distil selfplay10's final checkpoint into a 512-wide student.
+#
+# Purpose: capacity is the one remaining untested explanation for the ceiling.
+# Three separate things now sit at the same strength — selfplay10 from 200k to
+# 500k (50.06% head to head), all of selfplay11 across 75k-200k, and the feature
+# set makes no difference. Width has never been tried in the production regime.
+#
+# Why distil rather than widen the checkpoint directly: hidden-width expansion
+# needs a function-preserving transform (Net2Wider, or zero-outgoing padding),
+# and this machinery already exists and is tested. NNTeacher explicitly supports
+# a student whose architecture differs from the teacher's.
+#
+# The teacher is 986-wide (tensor V1, pre-Group-G) and the student is 1010
+# (V2). That is fine and intended: the append-only layout means the teacher
+# reads the first 986 columns of each student row, byte-identically to the
+# tensor it trained on. The student simply sees 24 Group G columns the teacher
+# cannot, and learns whatever the teacher's targets imply about them.
+#
+# GATE BEFORE SELF-PLAY. Distillation trains the student to match the teacher's
+# VALUES. Playing strength depends on the argmax over afterstates, and Group H
+# just demonstrated those can come apart badly — it moved BCE by 0.0040 at
+# t=9.4 and produced negative Elo. So when this finishes, run a tournament of
+# the student against SP10-500k before starting any self-play. Accept at within
+# ~1pp over 5000 games; below that the student starts behind, and self-play
+# recovering that ground would masquerade as a capacity gain.
+#
+# Pairing constraint from DistilConfig: use_duel_margin_maximization=false MUST
+# accompany output_activation "sigmoid" (true pairs with "tanh"). This matches
+# selfplay10's own recipe, which trained on binary win/loss with sigmoid+BCE.
+
+distil:
+  teacher_kind: nn
+  teacher_checkpoint: ./checkpoints/mlp-256/selfplay10/checkpoint_step_500000
+  game_variant: 1v1
+
+  self_play:
+    num_workers: 24
+    num_games: 2048
+    max_inference_batch: 4096
+    min_games_per_batch: 2
+    batch_timeout_ms: 5
+    num_coordinators: 3
+
+  student:
+    hidden_layers: 3
+    hidden_width: 512
+    architecture: mlp
+    output_activation: sigmoid
+    loss_function: bce
+    learning_rate: 0.0004
+
+  train_batch_size: 8192
+  replay_buffer_capacity: 2000000
+  min_samples_to_start: 100000
+  # Teacher inference is the expensive part here (a full NN forward per
+  # afterstate rather than a heuristic call), so amortise each sample over a
+  # few gradient steps instead of the one-pass default.
+  samples_per_train: 3.0
+  samples_per_games_rate: 1.0
+
+  # Target normalisation must match the student's sigmoid head.
+  use_duel_margin_maximization: false
+  duel_margin_maximization_scale: 2000
+
+  max_steps: 150000
+  min_steps: 10000
+  eval_interval: 5000
+  eval_games: 2000
+  reference_heuristic_version: 2
+  convergence_win_rate_delta: 0.02
+  convergence_patience: 3
+  final_eval_games: 5000
+
+  checkpoint_interval: 10000
+  max_checkpoints: 5
+  checkpoint_dir: checkpoints/mlp-512/distil_sp10
+  log_dir: ./logs/mlp-512/distil_sp10
+  log_path: ./logs/mlp-512/distil_sp10/distil_log.csv
