@@ -1,5 +1,6 @@
 # Model tests — Task 07: neural network tests
 add_executable(model_tests
+    widen_input_test.cc
     model_test.cc
     inference_test.cc
     trainer_test.cc

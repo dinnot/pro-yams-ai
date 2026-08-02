@@ -385,6 +385,61 @@ void ModelTrainer::load_checkpoint(const std::string& path,
     training_step_ = training_step;
 }
 
+// ---------------------------------------------------------------------------
+// widen_input_layer — copy `src` into `dst` when dst's input layer is WIDER.
+//
+// The tensor layout is append-only: a newer version keeps every older feature
+// at its original offset and appends new groups at the end. So the checkpoint's
+// features occupy dst's leading input columns, and zeroing the remainder makes
+// the widened network compute EXACTLY the old one — the new inputs contribute
+// w·x = 0. That makes this a lossless warm start rather than an approximation:
+// a run resumed this way begins at precisely the old checkpoint's strength and
+// can only move as the new features earn their weights.
+//
+// Zero-init is safe here (it does not trap the new columns at zero the way a
+// zero-initialised full layer would): the gradient w.r.t. those weights is
+// dL/dy · x, which is non-zero as soon as the new features are, and everything
+// downstream is already trained and asymmetric.
+//
+// Every other parameter must match exactly — anything else is a genuine
+// mismatch, not a version bump, and throws.
+// ---------------------------------------------------------------------------
+static void widen_input_layer(ProYamsNet& src, ProYamsNet& dst) {
+    torch::NoGradGuard no_grad;
+    auto dst_params = dst.named_parameters();
+    for (const auto& item : src.named_parameters()) {
+        const std::string& name = item.key();
+        torch::Tensor s = item.value();
+        torch::Tensor* d = dst_params.find(name);
+        if (d == nullptr) {
+            throw std::runtime_error("widen_input_layer: checkpoint parameter '" +
+                                     name + "' has no counterpart in the model");
+        }
+        if (s.sizes() == d->sizes()) {
+            d->data().copy_(s.data());
+            continue;
+        }
+        const bool is_projection_weight = (name == "hidden_blocks.0.weight");
+        if (is_projection_weight && s.dim() == 2 && d->dim() == 2 &&
+            s.size(0) == d->size(0) && s.size(1) < d->size(1)) {
+            d->data().zero_();
+            d->data().narrow(1, 0, s.size(1)).copy_(s.data());
+            continue;
+        }
+        throw std::runtime_error(
+            "widen_input_layer: parameter '" + name + "' shape " +
+            c10::str(s.sizes()) + " cannot be widened to " + c10::str(d->sizes()) +
+            " — only the input width of hidden_blocks.0 may grow");
+    }
+    auto dst_buffers = dst.named_buffers();
+    for (const auto& item : src.named_buffers()) {
+        torch::Tensor* d = dst_buffers.find(item.key());
+        if (d != nullptr && d->sizes() == item.value().sizes()) {
+            d->data().copy_(item.value().data());
+        }
+    }
+}
+
 void ModelTrainer::load_weights(const std::string& path) {
     wait_until_step_complete();
     torch::serialize::InputArchive archive;
@@ -401,6 +456,34 @@ void ModelTrainer::load_weights(const std::string& path) {
     };
     int ckpt_hidden_layers = static_cast<int>(
         read_int64("hidden_layers", config_.hidden_layers));
+
+    // Append-only tensor widening: a checkpoint from an older tensor version
+    // has a narrower input layer. Load it into a model shaped like the
+    // checkpoint, then copy across with the new columns zeroed (see
+    // widen_input_layer). Weights-only by design — the full resume path keeps
+    // optimizer state whose moment tensors are tied to the old shapes, so a
+    // width change there must fail loudly rather than be silently patched.
+    const int ckpt_input = static_cast<int>(read_int64("input_size", -1));
+    if (ckpt_input > 0 && ckpt_input < config_.input_size) {
+        std::cerr << "Note: widening checkpoint input " << ckpt_input << " -> "
+                  << config_.input_size
+                  << " (appended features zero-initialised; the loaded network"
+                     " is function-identical to the checkpoint).\n";
+        ModelConfig src_cfg = config_;
+        src_cfg.input_size = ckpt_input;
+        ProYamsNet src(src_cfg);
+        load_model_weights_from_archive(archive, src, path, ckpt_hidden_layers);
+        widen_input_layer(src, *model_);
+        model_->to(device_);
+        return;
+    }
+    if (ckpt_input > 0 && ckpt_input > config_.input_size) {
+        throw std::runtime_error(
+            "ModelTrainer::load_weights: checkpoint input_size " +
+            std::to_string(ckpt_input) + " exceeds model input_size " +
+            std::to_string(config_.input_size) +
+            " — narrowing is not defined by the append-only layout");
+    }
 
     load_model_weights_from_archive(archive, *model_, path, ckpt_hidden_layers);
     model_->to(device_);
