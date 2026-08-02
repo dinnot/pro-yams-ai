@@ -318,6 +318,20 @@ void DistilLoopT<Traits>::run() {
     buffer_->stop();
     orchestrator_->stop();
 
+    // Always persist the FINAL weights. maybe_checkpoint() only fires on
+    // checkpoint_interval boundaries, so a run that stops on convergence at a
+    // non-multiple step silently discards the very model it just certified —
+    // e.g. converging at 45000 with interval 10000 leaves 40000 as the newest
+    // checkpoint and the converged weights nowhere on disk.
+    if (!config_.checkpoint_dir.empty()) {
+        const std::string stem = config_.checkpoint_dir + "/checkpoint_step_"
+                                 + std::to_string(training_step_);
+        if (!std::filesystem::exists(stem + ".model")) {
+            student_trainer_->save_checkpoint(stem, training_step_, 0.0, 0.0);
+            prune_old_checkpoints(config_.checkpoint_dir, config_.max_checkpoints);
+        }
+    }
+
     // Always run the final report — gives a headline number with a tighter
     // CI than the per-interval eval and a single canonical CSV row for
     // downstream tooling.

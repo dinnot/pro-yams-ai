@@ -47,14 +47,25 @@ distil:
     architecture: mlp
     output_activation: sigmoid
     loss_function: bce
+    # MEASURED. The frozen-buffer LR sweep found 0.002-0.008 far better than
+    # 0.0005 on a stationary supervised target, and distillation against a
+    # frozen teacher IS such a target -- so 0.002 looked justified. It is not:
+    # at spt=12, lr 0.0004 -> eval 0.7315 and lr 0.002 -> eval 0.7035. The
+    # frozen-probe result does not transfer here either. Left at selfplay10's
+    # value.
     learning_rate: 0.0004
 
   train_batch_size: 8192
   replay_buffer_capacity: 2000000
   min_samples_to_start: 100000
-  # Teacher inference is the expensive part here (a full NN forward per
-  # afterstate rather than a heuristic call), so amortise each sample over a
-  # few gradient steps instead of the one-pass default.
+  # MEASURED, do not raise. The teacher is frozen so its labels never go
+  # stale, which suggests high reuse should be nearly free -- but it is not.
+  # A 10k-step A/B at lr 0.0004: spt=3.0 -> eval 0.754 / loss 0.5691 in 215s;
+  # spt=12.0 -> eval 0.7315 / loss 0.5772 in 198s. An 8% wall-clock saving for
+  # 2.3pp of student strength. Per-batch sample diversity matters more than
+  # label freshness here, and teacher throughput is not actually the binding
+  # constraint on total runtime (~200s per 10k steps => ~50min for the full
+  # 150k, so speed is not worth trading quality for).
   samples_per_train: 3.0
   samples_per_games_rate: 1.0
 
@@ -64,6 +75,8 @@ distil:
 
   max_steps: 150000
   min_steps: 10000
+  # Evals stall the GPU (student vs heuristic V2 is CPU-only), but the full
+  # run is only ~50 minutes, so visibility is worth more than the stall.
   eval_interval: 5000
   eval_games: 2000
   reference_heuristic_version: 2

@@ -1,0 +1,99 @@
+# Run B — selfplay12: does WIDTH buy anything that 256 could not reach?
+#
+# Warm-started from the distilled 512 student (checkpoints/mlp-512/distil_sp10/
+# checkpoint_step_70000), which measured 47.1% head-to-head against
+# SP10-500k over 5000 games -- i.e. ~22 Elo BEHIND its own teacher. The
+# distillation converged on a win-rate gap measured against heuristic V2, a
+# reference where both nets score ~0.83 and a 3pp head-to-head difference is
+# invisible.
+#
+# That deficit makes this test CONSERVATIVE rather than invalid. The question
+# is the endpoint, not the delta: Run A (selfplay11) warm-started a 256-wide
+# net at EXACTLY SP10-500k strength -- lossless input widening, verified to
+# 1e-6 -- and 200k steps of self-play took it to 48.8%, i.e. backwards from
+# parity. So the 256-wide net, given a strictly better start and the same
+# recipe, could not exceed its own baseline. Anything meaningfully above 50%
+# here is something width achieved that 256 did not.
+#
+# DECISION RULE (endpoint vs SP10-500k, >= 5000 games):
+#   > 52%   capacity effect
+#   ~ 50%   recovered the distillation deficit only; no capacity gain
+#   < 48%   512 is worse; capacity is not the ceiling
+#
+# Read a plateau at 50% as "no effect", NOT as "+2.9pp of gain" -- the first
+# ~3pp of climb is plausibly cheap recovery of distillation artifacts rather
+# than learning, so only clearing 52% counts as signal.
+#
+# Everything else is deliberately identical to selfplay10/selfplay11 -- LR,
+# back-off, TD(lambda), temperature, past-opponent rate, tspc -- so width is
+# the only variable. In particular the LR stays at 0.00045 despite the frozen
+# probe preferring lower rates for wider nets: that probe's conclusions have
+# failed to transfer three times now (self-play capacity, self-play LR,
+# distillation LR), and comparability with Run A is worth more than acting on
+# it a fourth time.
+#
+# Tensor is V2 (1010, Group G). The distilled student is already at that
+# layout, so --checkpoint loads it directly with no widening.
+
+num_steps: 500000
+
+training:
+  replay_capacity: 1000000
+  min_buffer_size: 100000
+  train_batch_size: 8192
+  train_steps_per_collect: 0.041
+  model_swap_interval: 100
+  checkpoint_interval: 25000
+  max_checkpoints: 10
+
+  td_mode: tdlambda
+  td_lambda: 0.95
+
+  initial_temperature: 0.001
+  min_temperature: 0.001
+  temperature_decay: 1.0
+  temperature_decay_start_step: 0
+  temperature_decay_start_value: 0.001
+  initial_epsilon: 0
+
+  # 10k games keeps the back-off's noise floor tight: the plateau test compares
+  # window means whose SE is sqrt(p(1-p)/(eval_games*3)).
+  eval_interval: 25000
+  eval_games: 10000
+
+  lr_backoff_enabled: true
+  lr_backoff_factor: 0.7
+  lr_backoff_min_lr: 0.0000001
+
+  checkpoint_dir: checkpoints/mlp-512/selfplay12
+  log_dir: ./logs/mlp-512/selfplay12
+  log_path: ./logs/mlp-512/selfplay12/training_log.csv
+  debug_mode: false
+
+  initial_heuristic_weight: 0
+  heuristic_decay_steps: 0
+  logs_on_start: true
+
+  use_duel_margin_maximization: false
+  duel_margin_maximization_scale: 2000
+  use_pbrs: false
+  pbrs_upper_reward: 0.1
+  pbrs_clean_reward: 0.2
+
+  past_opponent_probability: 0.2
+
+  self_play:
+    max_inference_batch: 4096
+    min_games_per_batch: 2
+    batch_timeout_ms: 5
+    num_workers: 24
+    num_games: 2048
+    num_coordinators: 3
+
+  model:
+    hidden_layers: 3
+    hidden_width: 512
+    learning_rate: 0.00045
+    output_activation: sigmoid
+    loss_function: bce
+    architecture: mlp

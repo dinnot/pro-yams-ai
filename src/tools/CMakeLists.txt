@@ -86,3 +86,13 @@ target_include_directories(dp_t5_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_executable(feature_ablation feature_ablation.cc)
 target_link_libraries(feature_ablation PRIVATE model engine ${TORCH_LIBRARIES})
 target_include_directories(feature_ablation PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+# rollout_calibration — one-off experiment tool: measures how far the value
+# head's predictions sit from Monte Carlo ground truth, with the binomial
+# sampling noise debiased out, and decomposes the training loss into
+# irreducible outcome entropy vs remaining model error. Answers whether a loss
+# plateau is a saturated predictor or unrealised headroom -- something neither
+# self-play loss nor a calibration check can distinguish.
+add_executable(rollout_calibration rollout_calibration.cc)
+target_link_libraries(rollout_calibration PRIVATE eval engine solver model ${TORCH_LIBRARIES})
+target_include_directories(rollout_calibration PRIVATE ${CMAKE_SOURCE_DIR}/src)
