@@ -42,6 +42,13 @@
 // Usage:
 //   rollout_calibration --checkpoint checkpoints/.../checkpoint_step_500000 \
 //                       --positions 1000 --rollouts 1000 --threads 14
+//
+// DEVICE: defaults to CPU so this can run alongside a training job without
+// touching the GPU. Pass --device cuda when the GPU is free -- rollout cost is
+// dominated by per-turn NN inference, so it converts almost directly into
+// sample size. Note the calls serialise on InferenceEngine-style locking inside
+// libtorch, so more threads past a point buys little on CUDA; the win comes
+// from each individual forward being faster.
 // ===========================================================================
 
 #include <algorithm>
@@ -105,7 +112,7 @@ double predict(ProYamsNet& model, torch::Device device,
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string ckpt;
+    std::string ckpt, device_arg = "cpu";
     int positions = 500, rollouts = 1000, threads = 12;
     uint64_t seed = 4242;
 
@@ -115,18 +122,29 @@ int main(int argc, char** argv) {
         else if (a == "--positions"  && i + 1 < argc) positions = std::stoi(argv[++i]);
         else if (a == "--rollouts"   && i + 1 < argc) rollouts = std::stoi(argv[++i]);
         else if (a == "--threads"    && i + 1 < argc) threads = std::stoi(argv[++i]);
+        else if (a == "--device"     && i + 1 < argc) device_arg = argv[++i];
         else if (a == "--seed"       && i + 1 < argc) seed = std::stoull(argv[++i]);
         else {
             std::cerr << "usage: rollout_calibration --checkpoint STEM "
-                         "[--positions N] [--rollouts X] [--threads N]\n";
+                         "[--positions N] [--rollouts X] [--threads N] "
+                         "[--device cpu|cuda]\n";
             return 2;
         }
     }
     if (ckpt.empty()) { std::cerr << "--checkpoint required\n"; return 2; }
     if (rollouts < 2) { std::cerr << "--rollouts must be >= 2 (debiasing needs X>1)\n"; return 2; }
 
-    // CPU by default: this is meant to run alongside a training job.
-    const torch::Device device(torch::kCPU);
+    // CPU by default so this can run alongside a training job; --device cuda
+    // when the machine is free. Fail loudly rather than silently falling back,
+    // otherwise a "cuda" run that quietly used CPU would look like the GPU
+    // bought nothing.
+    bool want_cuda = (device_arg == "cuda" || device_arg == "gpu");
+    if (want_cuda && !torch::cuda::is_available()) {
+        std::cerr << "rollout_calibration: --device " << device_arg
+                  << " requested but CUDA is not available\n";
+        return 1;
+    }
+    const torch::Device device(want_cuda ? torch::kCUDA : torch::kCPU);
 
     std::cout << "Building precomputed tables ...\n" << std::flush;
     PrecomputedTables tables;
@@ -141,7 +159,8 @@ int main(int argc, char** argv) {
     std::cout << "checkpoint " << ckpt << "  input_size " << cfg.input_size
               << "  hidden " << cfg.hidden_layers << "x" << cfg.hidden_width << "\n"
               << positions << " positions x " << rollouts << " rollouts, "
-              << threads << " threads\n\n" << std::flush;
+              << threads << " threads, device "
+              << (device.is_cuda() ? "cuda" : "cpu") << "\n\n" << std::flush;
 
     std::vector<Probe> probes(static_cast<size_t>(positions));
     std::atomic<int> done{0};
