@@ -23,18 +23,48 @@
 #include "solver/precomputed_tables.h"
 #include "solver/solver.h"
 
+// ---------------------------------------------------------------------------
+// A turn is exactly one NN forward: solver_get_requests enumerates every
+// afterstate, the net values them all at once, and the reroll/stop DP that
+// follows reuses those values without touching the net again. That structure
+// lets the turn split cleanly in two, so callers driving many games at once can
+// pool their afterstates into a single forward:
+//
+//   versioned_turn_prepare -> fills buffers.requests + writes tensor rows
+//   (caller runs ONE forward over the pooled rows, scatters into buffers.evs)
+//   versioned_turn_finish  -> resolves rerolls and places
+//
+// versioned_nn_play_turn keeps the original one-game-at-a-time behaviour by
+// calling both around its own forward.
+// ---------------------------------------------------------------------------
+
+/// Enumerate this turn's afterstates and write their tensors to `out`.
+/// Returns the number of rows written (0 => no forward needed for this game;
+/// call versioned_turn_finish anyway, it takes the degenerate path).
 template <typename Traits>
-void versioned_nn_play_turn(ProYamsNet& model, torch::Device device,
-                             GameStateT<Traits>& state, GameContextT<Traits>& ctx,
-                             const PrecomputedTables& tables,
-                             SolverBuffers& buffers,
-                             std::vector<float>& tensor_buffer,
-                             const SolverConfig& config, RNG& rng) {
+int versioned_turn_prepare(GameStateT<Traits>& state, GameContextT<Traits>& ctx,
+                           const PrecomputedTables& tables,
+                           SolverBuffers& buffers, float* out) {
     buffers.dp_computed = false;
     buffers.evs_blended = false;
 
     solver_get_requests<Traits>(state, ctx, tables, buffers);
+    if (buffers.request_count == 0) return 0;
 
+    generate_tensor_batch<Traits>(state.board, ctx,
+                                   static_cast<int>(state.board.current_player),
+                                   buffers.requests, buffers.request_count,
+                                   tables, out);
+    return buffers.request_count;
+}
+
+/// Resolve the turn from buffers.evs (already filled by the caller's forward)
+/// and advance the game by exactly one placement.
+template <typename Traits>
+void versioned_turn_finish(GameStateT<Traits>& state, GameContextT<Traits>& ctx,
+                           const PrecomputedTables& tables,
+                           SolverBuffers& buffers,
+                           const SolverConfig& config, RNG& rng) {
     if (buffers.request_count == 0) {
         while (can_reroll<Traits>(state, ctx)) {
             perform_reroll<Traits>(state, 0, rng);
@@ -46,29 +76,6 @@ void versioned_nn_play_turn(ProYamsNet& model, torch::Device device,
                                       all.placements[0].row, rng);
         }
         return;
-    }
-
-    generate_tensor_batch<Traits>(state.board, ctx,
-                                   static_cast<int>(state.board.current_player),
-                                   buffers.requests, buffers.request_count,
-                                   tables, tensor_buffer.data());
-
-    {
-        torch::NoGradGuard no_grad;
-        const int in = model.config().input_size;
-        auto input = torch::from_blob(
-            tensor_buffer.data(),
-            {buffers.request_count, Traits::kTensorSize},
-            torch::kFloat32
-        );
-        if (in < Traits::kTensorSize)
-            input = input.slice(/*dim=*/1, /*start=*/0, /*end=*/in).contiguous();
-        input = input.to(device);
-        auto output = model.forward(input).to(torch::kCPU).contiguous();
-        const float* ptr = output.template data_ptr<float>();
-        for (int i = 0; i < buffers.request_count; ++i) {
-            buffers.evs[i] = static_cast<double>(ptr[i]);
-        }
     }
 
     while (true) {
@@ -92,4 +99,30 @@ void versioned_nn_play_turn(ProYamsNet& model, torch::Device device,
             perform_reroll<Traits>(state, result.hold_mask, rng);
         }
     }
+}
+
+template <typename Traits>
+void versioned_nn_play_turn(ProYamsNet& model, torch::Device device,
+                             GameStateT<Traits>& state, GameContextT<Traits>& ctx,
+                             const PrecomputedTables& tables,
+                             SolverBuffers& buffers,
+                             std::vector<float>& tensor_buffer,
+                             const SolverConfig& config, RNG& rng) {
+    const int rows = versioned_turn_prepare<Traits>(state, ctx, tables, buffers,
+                                                    tensor_buffer.data());
+    if (rows > 0) {
+        torch::NoGradGuard no_grad;
+        const int in = model.config().input_size;
+        auto input = torch::from_blob(
+            tensor_buffer.data(), {rows, Traits::kTensorSize}, torch::kFloat32);
+        if (in < Traits::kTensorSize)
+            input = input.slice(/*dim=*/1, /*start=*/0, /*end=*/in).contiguous();
+        input = input.to(device);
+        auto output = model.forward(input).to(torch::kCPU).contiguous();
+        const float* ptr = output.template data_ptr<float>();
+        for (int i = 0; i < rows; ++i) {
+            buffers.evs[i] = static_cast<double>(ptr[i]);
+        }
+    }
+    versioned_turn_finish<Traits>(state, ctx, tables, buffers, config, rng);
 }
