@@ -290,13 +290,30 @@ RunB-500k against its own earlier selves:
 
 The last 25k steps bought nothing measurable.
 
-### ⚠️ Caveat: run-to-run variance exceeds the binomial CI
+### ~~⚠️ Caveat: run-to-run variance exceeds the binomial CI~~ — RETRACTED 2026-08-05
 
-RunB-300k vs SP10-500k measured **47.20% ±1.79** in the 300k tournament and **45.02% ±1.38** in
-the 500k tournament — same two bots, same matchup, a 2.2pp gap on barely-overlapping intervals.
-D-70k moved 46.07% → 47.27% between the same two runs. So the true error bar is nearer **±2pp**
-than the binomial ±1.4, and differences of ~1pp between checkpoints should be read as noise.
-This cuts both ways: the b300 dip is partly artifact, and so is some of the apparent recovery.
+An earlier version of this section claimed the true tournament error bar was nearer **±2pp**
+than the binomial ±1.4, citing RunB-300k vs SP10-500k reading **47.20% ±1.79** in the 300k
+tournament and **45.02% ±1.38** in the 500k one — a 2.2pp gap on the same matchup.
+
+**That was a selection error.** It took the largest of five available cross-tournament
+comparisons and generalised from it. Five fixed pairings appear in *both* tournaments:
+
+```
+  sp10_500 vs v13        80.65% (n=3000)  vs  81.38% (n=5000)   -0.80 SE
+  sp10_200 vs v13        81.67%           vs  80.43%            +1.37 SE
+  sp10_500 vs sp10_200   50.62%           vs  51.46%            -0.73 SE
+  d70k     vs sp10_500   46.07%           vs  47.27%            -1.04 SE
+  b300     vs sp10_500   47.20%           vs  45.02%            +1.89 SE
+```
+
+Mean |z| ≈ 1.2, and 1.89 is unremarkable as the largest of five draws. **There is no evidence
+of excess run-to-run variance — binomial is the error bar.** So doubling games genuinely buys
+the full √2: SE 0.71 → 0.50pp at 5k → 10k, 95% CI ±1.39 → ±0.98pp.
+
+Two consequences. The b300 dip is *real*, not partly artifact — it needs no special pleading.
+And keeping `sp10_500` plus a fixed heuristic in every tournament is worth its cost, because
+those repeated pairings are what make this check possible at all.
 
 ## 8. Conclusions
 

@@ -44,8 +44,8 @@ reducible error**; the last bucket alone holds 38.4% from 18.1% of turns. Verifi
 estimator artifact — see §11.5.
 
 **(2) Self-play converges to a V^π fixed point and stops.**
-SP10-500k vs SP10-200k is **51.46% ±1.39** head-to-head — 300k extra steps for ~1.5pp, and with
-real run-to-run tournament variance nearer ±2pp, that is "between nothing and +3pp". Aggregate
+SP10-500k vs SP10-200k is **51.46% ±1.39** head-to-head — 300k extra steps for ~1.5pp, a
+result whose CI only just excludes 50%. Aggregate
 headroom is 0.00449 nats = 0.92% of the loss: the evaluation step has converged. Two escapes
 have been tested and rejected:
 
@@ -760,8 +760,8 @@ Exact labels are noiseless, and a root-held-out estimate is unbiased for its **d
 sampling distribution**. It is not automatically an unbiased estimate of gameplay-distribution
 error, nor do backed-label holdouts measure V* past horizon K. Within those limits it directly
 measures whether the exact fitting mechanism engaged. Per-checkpoint tournaments are *not* the
-alternative — at 5000 games SE is 0.7pp against real run-to-run variance nearer ±2pp, too noisy
-to act on and too expensive to run often. This splits "mechanism never engaged" from
+alternative — at 5000 games SE is 0.7pp (0.5pp at 10000), too noisy to act on per checkpoint
+and too expensive to run often. This splits "mechanism never engaged" from
 "mechanism worked but did not convert".
 
 ### 11.3 Heuristic eval is a smoke detector, not a thermometer
@@ -794,7 +794,11 @@ mechanism but is neither guaranteed nor sufficient evidence of success.
 
 Worth doing regardless of this project. `tournament.cc` alternates seats but adjacent
 seat-swapped games use different RNG seeds, so seat bias cancels in expectation without the
-games being *paired*. Measured run-to-run variance is ~±2pp against a binomial SE of 0.7pp.
+games being *paired*. Note the motivation is **not** excess variance: five fixed pairings
+measured across the 300k and 500k tournaments agree within binomial noise (max 1.89 SE of five),
+so a ~±2pp "real variance" figure quoted in earlier revisions was a selection error and is
+retracted. Pairing is worth doing because it removes shared dice luck from the *binomial*
+component, not because an unexplained component exists.
 
 Add an optional paired mode: same coefficient permutation for both orientations; a counter-based
 random tape indexed by turn, roll and die slot; swap agents preserving the tape; analyse paired
