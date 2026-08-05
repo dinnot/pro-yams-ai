@@ -394,6 +394,104 @@ Note that a further extension of selfplay12 changes nothing: from 47.96%, at the
 decelerating curve. A 300k extension lands ~49–50% — squarely in the "recovered the
 distillation deficit only; no capacity gain" bucket the config already pre-labels as no signal.
 
+## 11. The 800k extension and its tournament (2026-08-05)
+
+Run and settled in one session. **Read this section before proposing anything about RunB.**
+
+### What was run
+
+`selfplay12` extended 500k -> 800k (config committed as `39f2db7`), resumed with optimizer and
+replay buffer intact, ~11 h. Then a 4-bot tournament at **10,000 games/matchup** (60k games,
+`logs/tournaments/800k_raw.json`) — a deliberately narrow field replacing the old 10-bot grid,
+which buys +/-0.98pp per pairing instead of +/-1.39pp at a quarter of the cost.
+
+### The gate: no capacity effect at 800k
+
+```
+                b775     b800   sp10_500      v13        leaderboard (mean of 3)
+b775              —    50.47%    48.75%    80.90%        SP10-500k    61.27%
+b800         49.53%        —    48.67%    80.32%        RunB-775k    60.04%
+sp10_500     51.25%   51.33%         —    81.23%        RunB-800k    59.50%
+v13          19.10%   19.68%    18.77%         —        HeuristicV13 19.18%
+```
+
+**RunB-800k vs SP10-500k = 48.67%, CI [47.69, 49.64]** — excludes the 52% bar decisively, sits
+just under parity. Both checkpoints agree (48.75 / 48.67) and `b775` vs `b800` = 50.47% says the
+last 25k did nothing.
+
+### ⚠ But "closed" is the WRONG conclusion — the trend is not dead
+
+An earlier draft of this section said width was closed. That conflated *"no significant gain over
+300k steps"* with *"the rate is zero"*. The full trajectory against the frozen SP10-500k
+reference:
+
+```
+d70k 47.27%  ->  b300 45.02% (trough)  ->  b500 47.96%  ->  b775 48.75%  ->  b800 48.67%
+```
+
+| window | rate | significance | 95% CI on rate |
+|---|---|---|---|
+| 300k -> 500k | +1.47pp/100k | 2.9 SE | [+0.49, +2.45] |
+| 500k -> 800k | +0.24pp/100k | 0.8 SE | **[-0.33, +0.80]** |
+
+From the trough it is **+3.65pp over 500k steps** — genuinely upward. The rate decelerated ~6x,
+but the recent window cannot distinguish zero from +0.80pp/100k. Cost to reach the bar:
+
+```
+                        -> 50% parity     -> 52% bar
+recent point estimate      554k / 21h      1387k / 52h
+CI upper end               166k /  6h       416k / 16h
+```
+
+Also unrebutted: RunB has had 800k self-play steps against SP10's ~2.25M across nine chained
+runs (§10). It is at ~1/3 the training and 1.3pp behind.
+
+**The discriminating experiment is another ~300k** (800k -> 1.1M, ~11 h). At 0.24pp/100k it lands
+~49.4%; at 0.80 it lands ~51.1%. Those are ~1.7pp apart, comfortably resolvable at +/-0.98pp.
+Not started — pending a decision.
+
+### The LR back-off: a real proxy gain that did not convert
+
+The back-off fired at 675k (`lr_backoff_log.csv`: 0.00045 -> 0.000315) after three consecutive
+non-improving windows, and the heuristic eval stepped up immediately:
+
+```
+pre-backoff  (525-675k, n=7)  0.8231   max 0.8252
+post-backoff (700-800k, n=5)  0.8314   min 0.8260     +0.82pp, 3.7 SE
+```
+
+All five post-back-off evals exceed all seven prior ones — P = 1/C(12,5) ~ **0.13%**
+distribution-free. The step change was real and is not in dispute. **It produced no measurable
+strength**: the whole 500k->800k window, back-off included, moved head-to-head +0.71pp at 0.8 SE.
+
+Third instance of the same pattern on this project:
+
+| | proxy said | tournament said |
+|---|---|---|
+| Group H | BCE +0.00396 (t=9.4), heuristic +0.75pp | **-1.2pp Elo** |
+| selfplay12 to 500k | heuristic +4.3pp over the run | **+0.69pp** |
+| LR back-off | heuristic +0.82pp (3.7 SE, P=0.0013) | **+0.71pp, 0.8 SE** |
+
+The two heuristics also disagree with each other: on V2 (training eval) RunB-800k reached parity
+with SP10; on V13 it sits ~1pp behind. Neither matched the direct result.
+
+### The cross-tournament control worked
+
+`SP10-500k vs HeuristicV13`, the fixed pairing now carried through all three tournaments:
+
+```
+300k tourney   80.65% +/-1.41  (n=3000)
+500k tourney   81.38% +/-1.08  (n=5000)
+800k tourney   81.23% +/-0.77  (n=10000)
+```
+
+All overlapping — direct confirmation that tournament variance is binomial and that the "+/-2pp
+real variance" claim retracted in §7 was indeed a selection error. **Keep `sp10_500` plus a
+fixed heuristic in every future tournament**; those repeated pairings are the only reason this
+check exists.
+
+---
+
 ---
 
 ### Housekeeping notes
