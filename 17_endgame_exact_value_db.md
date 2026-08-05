@@ -1,7 +1,7 @@
 # 17 — Exact endgame values: solver, corpus, and retrograde curriculum
 
 **Status:** design, not started
-**Date:** 2026-08-05 (rev 2, incorporating `17_review.md`)
+**Date:** 2026-08-05 (rev 4, incorporating follow-up review of rev 3)
 **Depends on:** findings in `rollout_calibration_results.md`
 
 > **Rev 2 changes.** Peer review (`17_review.md`) found two correctness defects that
@@ -9,6 +9,17 @@
 > The headline items: `pre_roll_ev` is **not exact today** (§4.1), the decidedness bound must
 > account for **retroactive score destruction** (§5.3), and passive TD(λ) propagation is
 > replaced as the primary mechanism by **retrograde fitted value iteration** (§8).
+>
+> **Rev 3 changes.** The second review turned the curriculum into an implementable algorithm:
+> each new shell now closes its child-state coverage *before* backing up its parents (§8.3),
+> decision topology is stored explicitly rather than treating a request buffer as one flat
+> comparison (§7.2), approximate labels carry teacher provenance (§4.3), and self-play anchors
+> have a concrete acquisition path (§9). It also narrows what is measurable beyond the exact
+> frontier (§8.7) and removes two remaining overclaims about calibration (§11.4, §14).
+>
+> **Rev 4 change.** Corrects the live-depth/afterstate-horizon mapping in §5.5. A
+> live-depth-`k` solve selects its action from `D_{k-1}` leaves, but its exact pre-roll value
+> labels the preceding afterstate in `D_k`; therefore `K = k_max`, not `k_max - 1`.
 
 ---
 
@@ -51,6 +62,10 @@ who writes the target. That is why exploration could not help.
 **The escape is a target that does not come from the net.** Exact brute-forced endgame values
 are policy-independent ground truth.
 
+Here **exact** means exhaustive action/chance enumeration with no rollout sampling and no neural
+leaves. The implementation still uses floating-point arithmetic, so equality and reproducibility
+claims below are subject to an explicit numeric tolerance.
+
 ### Scope note — this is marginal-strength work
 
 Across the 450k/475k/500k SP10 deployments, `recorded_games/` holds ~290 completed 1v1 human
@@ -58,6 +73,12 @@ games at a ~55.9% bot match score (observational, changing users, no paired cont
 checkpoint alone has ~62 games and is individually very uncertain). The bot is already viable.
 This project is about marginal strength, robustness, and visible blunders — not about making it
 work.
+
+**Implementation scope for this document is 1v1 / SP10.** All horizon counts, terminal tests,
+player flips and corpus sizing below assume 156 total placements and two alternating players.
+The serialized format carries `game_variant` so it is forward-compatible, but a 2v2 tablebase
+(312 placements, four seats and team-relative perspective) is a separate follow-up with its own
+benchmarks and validation.
 
 ## 2. Why exact values, not cheap MC labels
 
@@ -80,8 +101,11 @@ Three distinct things get conflated under "MC labels":
 2. a cardinal estimate of *every* afterstate under a continuation policy;
 3. a search decision saying which candidate looks best.
 
-`mc_bot` supplies (3) well. The solver needs (2) for all 50-150 requests, and resolving ~10⁻³
-differences there costs ~10⁵ rollouts per afterstate — more than solving exactly.
+`mc_bot` supplies (3) well. The solver needs (2) for all 50-150 requests. Resolving ~10⁻³
+differences costs roughly 10⁵-10⁶ rollouts per afterstate depending on the true probability and
+the confidence criterion (near p=0.5, conventional 95% precision is near the high end). That is
+unlikely to be competitive with shallow exact enumeration; Phase 1 measures the crossover
+rather than assuming it.
 
 **The narrow, defensible claim:** cheap rollouts *under the same continuation policy* largely
 reproduce V^π, so they leave the fixed point roughly where it is. It would be **too strong** to
@@ -89,7 +113,7 @@ say every biased teacher leaves the fixed point unchanged — a genuinely strong
 can teach a different one, which is what expert iteration does. Exact values are the cleanest
 leaf oracle for either approach (see §13.1).
 
-And the cost curves favour exact where it matters: deep in the endgame positions sit near 0/1,
+The cost geometry favours exact where it matters: deep in the endgame positions sit near 0/1,
 so **the region where exact solve is cheapest is the region where MC is least adequate.**
 
 ## 3. How exactness reaches the rest of the game
@@ -131,8 +155,8 @@ the complete action-relevant afterstate distribution**. Low held-out error on sa
 boards does not establish that.
 
 This is why the primary training design is §8's explicit retrograde curriculum, and why §7
-insists on preserving complete decision groups. TD-anchored self-play is retained as
-consolidation (§9), not as the propagation mechanism.
+insists on preserving complete solver-root bundles and their decision topology. TD-anchored
+self-play is retained as consolidation (§9), not as the propagation mechanism.
 
 ## 4. Phase 0 — correctness prerequisites
 
@@ -172,13 +196,25 @@ ruleset hash / Lucky Yams flag
 engine or scoring version
 BoardState fields
 perspective_player
-exact value
+target value
 remaining horizon
 origin root / game id
-decision_id                 (groups the afterstates one decision compares)
-reach or probability weight
-exact regret                (optional, for decision-aware training)
+root_id / request_id
+decision topology           (placement and hold contexts; §7.2)
+target_kind                 (exact | bellman_backup)
+teacher_checkpoint_hash     (absent for exact targets)
+child_corpus_manifest_hash  (for bellman_backup targets)
+generation_iteration / target_version
+named sampling weights      (transition probability, exact-policy leaf reach,
+                             checkpoint-policy leaf reach)
+decision-context/action regret records (optional, for decision-aware training)
 ```
+
+The provenance distinction is operational, not bookkeeping. Exact labels remain valid for a
+fixed ruleset forever. A `bellman_backup` label is only the output of a particular frozen
+teacher on a particular child set; it must be regenerated or explicitly accepted as stale when
+that teacher, the child closure, or the backup implementation changes. Never silently merge
+backed labels from different target versions.
 
 ### 4.4 Measurements before optimisation
 
@@ -195,6 +231,15 @@ roll* — exactly what an afterstate is worth once the turn passes. The recursiv
 existing solver on the opponent's turn with `compute_pre_roll_ev = true`, take `pre_roll_ev`".
 Request enumeration, score tables, transition probabilities and the V0/V1/V2 layers all carry
 over; recursive search supplies exact values for `buffers.evs`.
+
+Make that recursion an explicit board transition rather than replaying a fictitious dice roll:
+clone `BoardState` and `GameContext`, call `apply_placement` with the request's already-computed
+score and legal-cache updates enabled, and test terminality. For a nonterminal child, advance
+`current_player` exactly once and invoke a dedicated pre-roll evaluator; the concrete dice bytes
+in a synthetic `GameState` must not affect the answer. For a terminal child, do not advance the
+player. Store and return the value from the placing player's explicit perspective (§4.2). This
+avoids `perform_placement`, which would recalculate the score from arbitrary dice and consume an
+RNG roll.
 
 ### 5.2 Three correctness requirements
 
@@ -224,9 +269,6 @@ scratching SS sets an already-positive **LS to 0** (and sets `ls_scratched`,
 `compute_duel` then sums the rewritten cells. A bound may **not** assume a player's final raw is
 at least their current raw.
 
-*(The clean-bonus 200→100 flip on crush activation, `duel.cc:15-35`, does appear monotone on
-inspection. The destruction above is the mechanism that actually breaks the naive bound.)*
-
 **Per-column relaxation, with destruction accounted for:**
 
 ```
@@ -235,25 +277,52 @@ at_risk(p,c) = cells[p][c][SS]  if SS > 0 and LS is empty   (a later LS scratch 
              = 0                otherwise (both filled -> nothing left to scratch;
                                            both empty  -> nothing placed to destroy)
 
-min_raw(p,c) = current_raw(p,c) - at_risk(p,c)   + 0 for every remaining cell
-max_raw(p,c) = current_raw(p,c) + Σ kMaxScorePerRow over remaining cells in c
+cell_sum_min(p,c) = current positive-cell sum - at_risk(p,c)
+cell_sum_max(p,c) = current positive-cell sum
+                    + Σ kMaxScorePerRow[row] over remaining cells in c
+
+upper_sum_min(p,c) = current upper_sum
+upper_sum_max(p,c) = current upper_sum
+                     + Σ kMaxScorePerRow[row] over remaining upper cells in c
+
+raw_min = cell_sum_min + upper_section_bonus(upper_sum_min)
+raw_max = cell_sum_max + upper_section_bonus(upper_sum_max)
 ```
 
-Then maximise `(adj₀ − adj₁) · crush · coeff` over `crush ∈ {1..5}` and `bonus ∈ {100, 200}`
-across those ranges *without* checking joint reachability, and sum over the 6 columns.
-Deliberately optimistic ⇒ sound upper bound; mirrored ⇒ lower bound; matching signs ⇒ decided.
+For each player/column, build a conservative set of terminal clean flags:
+
+```
+can_be_clean   = !lower_has_scratch && upper_sum_max >= 60
+can_be_unclean =  lower_has_scratch || upper_sum_min < 60 || any lower cell is unfilled
+```
+
+When `can_be_clean`, the relaxation allows every unfilled lower cell to finish positive; do not
+reject the flag using Golden Rule or SS/LS feasibility. Once `upper_sum >= 60`, no lower scratch
+exists and every lower cell is filled, only `true` remains. These tests may admit unreachable
+flags; they must never exclude a reachable one.
+
+Then exhaustively enumerate the small relaxed Cartesian product
+`raw0 ∈ [raw0_min, raw0_max]`, `raw1 ∈ [raw1_min, raw1_max]`, and the two allowed clean-flag
+sets. For every tuple, compute `crush_multiplier` in both directions, take the actual
+`active_crush`, derive `bonus_value = active_crush > 1 ? 100 : 200`, and run the exact
+per-column formula from `compute_duel`. Do **not** independently choose a crush and clean-bonus
+value: that creates internally inconsistent outcomes. The minimum and maximum enumerated column
+scores, summed independently across all six columns, are conservative game-margin bounds.
+`margin_min > 0` proves Team 0, `margin_max < 0` proves Team 1, and
+`margin_min == margin_max == 0` proves a draw; every other interval is undecided.
 
 Also required:
 
-- **Clean status.** When `at_risk > 0` the destroying scratch also sets `lower_has_scratch`, so
-  the worst case loses the clean bonus (up to 200 × crush × coeff) on top of the raw loss. The
-  bound must decide "still achievable" vs "already impossible" correctly in each direction.
 - **Upper-bonus discontinuities.** `upper_section_bonus(sum)` is a step function; push min/max
   upper sums through it rather than interpolating.
 - **Golden Rule / SS-LS forward constraints** make the max looser than naive — sound, but it
   prunes less.
 
-Both bounds are wider than the naive version, so decidedness fires *less* often. Measure the
+Treat this optimisation as optional until it is mechanically checked: generate reachable
+small-tail states, enumerate all terminal continuations, assert the true minimum/maximum lie
+inside the relaxed bounds, and assert enabled/disabled solvers agree wherever pruning fires.
+
+This sound relaxation will generally prune less than the naive monotonic-raw bound. Measure the
 fire rate on `recorded_games/` before writing the optimisation: 30% justifies the code, 3% does
 not.
 
@@ -274,16 +343,35 @@ promise before §5.5 measures it.**
 
 ### 5.5 Benchmark
 
-Depth-parameterised solver; wall-clock per position at k = 1..5, with and without decidedness
-pruning. That curve sizes every downstream decision.
+Use two names to prevent an off-by-one implementation error:
+
+- **live depth `k`** = unfilled cells before the current player's placement decision;
+- **afterstate horizon `h`** = unfilled cells after an afterstate (`D_h` in §8).
+
+A live-depth-`k` action compares request leaves in `D_{k-1}`. However, the exact pre-roll EV of
+that same live position—flipped to the player who produced the preceding afterstate—is the exact
+label for that preceding state in `D_k`. Thus a validated live-depth-`k` evaluator provides both
+exact action selection at depth `k` and exact label capability through horizon `h=k` (`D_0`
+remains the terminal base case).
+
+Benchmark wall-clock per live position at `k = 1..5`, with and without decidedness pruning. If
+the largest validated live depth is `k_max`, the exact afterstate frontier is **`K = k_max`**.
+Harvesting one live-depth-`k_max` root produces one `D_{k_max}` root label but many
+`D_{k_max-1}` request children, so the densely populated shell is one shallower. That is a
+corpus-density/cost distinction, not a loss of exact label capability; any deliberate choice to
+train only through `k_max-1` must be recorded as a sampling-budget decision. Record both live
+depth and afterstate horizon in APIs, filenames and logs rather than using an unqualified
+`depth`. The benchmark curve sizes every downstream decision.
 
 ## 6. Phase 2 — size the prize before building anything else
 
 ### 6.1 Hybrid tournament
 
-**Play SP10-500k against itself with one side's last k placements handed to the exact solver**,
-at k=1, 2, 3 as each depth validates. Measures what perfect endgame play is worth in Elo with
-no training, no corpus, no injection.
+**Play SP10-500k against itself with one side switching to the exact action chooser whenever a
+live turn has at most k total unfilled cells**, at `k=1, 2, 3` as each live depth validates. Only
+the treatment side's action is overridden; the value used to choose it assumes optimal play by
+both sides through the remaining tail. This measures what perfect endgame action selection is
+worth in Elo with no training, no corpus and no injection.
 
 **It is not a bound in either direction.** It measures direct mistakes inside the solved tail
 *on states actually reached*. Retrograde training could additionally correct counterfactual
@@ -298,8 +386,10 @@ Balance seats, and use §12's paired dice tape if available.
 solve:
 
 1. reconstruct each 1v1 game turn by turn;
-2. for bot decisions inside the exact horizon, enumerate every legal request;
-3. compare the chosen action against exact optimal;
+2. for bot decisions inside the exact horizon, reconstruct the concrete hold or placement
+   context and all of its legal actions;
+3. evaluate every action through the exact V0/V1/V2 topology and compare the chosen action with
+   the exact optimum for that context;
 4. record exact **regret**, not just agreement;
 5. prioritise games flagged `ai_weird_moves` in `flagged.jsonl`;
 6. break down by win/loss and by column coefficient / rule pattern.
@@ -310,17 +400,40 @@ dice allocation.
 
 ### 6.3 Bounded counterfactual-regret probe
 
-At the turn just *outside* the solved frontier, enumerate the solver's request set, compare the
-net's argmax against exact, and price the disagreement in win probability. This catches the
-upside the hybrid structurally cannot see.
+Sample reached afterstates in `D_{K+1}`, just outside the solved frontier. Every request leaf in
+the next turn is then inside exact `D_K`. Build the exact V0/V1/V2 policy from exact leaf values;
+separately reconstruct the hold/placement policy selected from the network's leaf estimates.
+Evaluate both policies over the same dice transition tree with exact leaf payoffs and define
+
+```
+turn_regret(s) = exact pre-roll EV of optimal actions
+                 − exact pre-roll EV of network-selected actions
+```
+
+This is an exact, reach-weighted regret for the network's **whole within-turn policy**, not an
+argmax over a flat request table. It catches the upside the hybrid structurally cannot see.
 
 ### 6.4 Decision gate
+
+Pre-register a minimum worthwhile match-score effect `δ_min` after the Phase 1 latency/cost
+curve is known but before looking at tournament results (a reasonable initial default is 1.0
+percentage point). "Material" means the paired 95% interval excludes zero and the point estimate
+is at least `δ_min`; "small" means the interval's upper end is below `δ_min`. Anything between
+those cases is inconclusive: add paired games or run the bounded regret probe, rather than
+starting the large curriculum build on an ambiguous result.
+
+Likewise pre-register `r_min` and the probe's root-sampling distribution. "Substantial regret"
+means the bootstrap 95% lower bound on mean `turn_regret` exceeds `r_min`; "small regret" means
+its upper bound is below `r_min`. Choose `r_min` from the offline-pilot cost and desired EV gain,
+not after seeing the probe. Report the full regret distribution as well—the mean is the gate,
+while the upper tail diagnoses visible blunders.
 
 | hybrid gain | exact counterfactual regret | action |
 |---|---|---|
 | material | — | deploy the hybrid tail; proceed to Phase 3 |
 | small | substantial | small offline shell-training pilot only |
 | small | small | **stop — the prize is not there** |
+| any inconclusive dimension | any | gather evidence; no full build yet |
 
 ## 7. Phase 3 — the corpus
 
@@ -340,27 +453,54 @@ gradients.
 
 ### 7.2 Bounded reservoir, not a full dump
 
-Sample to:
+`solver_get_requests` is one leaf table reused by a hierarchy of decisions; it is **not one flat
+action set**. A no-reroll placement context compares the one applicable request per legal cell
+for a particular dice state. A hold context compares expectations over later dice states and
+ultimately over those placement contexts. Pairing every request emitted for a turn would train
+many actions that were never direct alternatives.
 
-- keep **complete decision groups** (all afterstates one decision compares, under one
-  `decision_id`) — this is what closes §3.2's counterfactual gap;
+Make the sampling unit a complete **solver-root bundle**, with enough topology to reconstruct the
+backup:
+
+```
+root_id
+request_id -> (placement, score, BoardState, target, provenance)
+placement_context_id -> (rolls_left, dice_state_id, legal candidate request_ids)
+hold_context_id -> (rolls_left, dice_state_id, action ids,
+                    transition references/probabilities or materialised action EVs)
+Lucky-Yams context -> legal maximum-score request_ids
+```
+
+The exact schema can mirror `req_map`, `scratch_map`, the dice-state placement maps and the
+V0/V1/V2 transitions rather than serialising redundant lists, but it must be versioned and
+losslessly reconstructible. Exact regret attaches to a concrete decision context/action, not to
+an isolated afterstate or the whole request buffer.
+
+Reservoir-sample root bundles to:
+
+- keep every request needed by each retained placement and hold context — this is what closes
+  §3.2's counterfactual gap;
 - keep difficult nonterminal frontier states;
 - balance remaining horizons;
 - balance values near 0, 0.5 and 1;
 - downsample decided and redundant terminal states;
 - prioritise small action gaps, large current-model regret, or checkpoint disagreement.
 
-Store **reach/probability weights** even if the first experiment ignores them: uniform sampling
-of stored afterstates does not reflect their mass inside the Bellman backup, where a rare score
-branch and a common one appear once each in the request set but carry very different weight.
+Store weights with explicit semantics even if the first experiment ignores them. At minimum,
+distinguish transition probability on a chance edge, leaf reach under the exact within-turn
+policy, and leaf reach under the checkpoint policy. They are different quantities: a rare score
+branch and a common one appear once each in the request table but have different chance mass,
+and changing the policy changes which branches reach a placement. Never put them in one
+ambiguous `reach_or_probability_weight` field.
 
 ### 7.3 Offline first, online later
 
-**Exact values never go stale — only the distribution of harvested boards does.** For the first
-experiments a fixed offline corpus is better because it gives every arm identical data, makes
-injection comparisons controlled and failures reproducible, decouples solver CPU from self-play
-throughput, and can mix SP10 roots, human-game roots (§6.2) and actively-selected hard roots
-(§13.3).
+**Exact records never go stale for a fixed ruleset — only their board distribution does.**
+Bellman-backed records are teacher-dependent and follow §4.3's regeneration/versioning rule.
+For the first experiments a fixed offline corpus is better because it gives every arm identical
+data, makes injection comparisons controlled and failures reproducible, decouples solver CPU
+from self-play throughput, and can mix SP10 roots, human-game roots (§6.2) and actively-selected
+hard roots (§13.3).
 
 Refresh periodically from the current greedy policy when it moves materially — a DAgger-style
 distribution update, requiring no return to temperature exploration. Online generation during
@@ -381,9 +521,10 @@ desired), but build a fresh or deliberately-constructed buffer.
 
 ## 8. Phase 4 — retrograde fitted value iteration (conditional on §6.4)
 
-This replaces rev 1's "anchor and let TD(λ) carry it backward" with explicit, measurable
-backward induction. It does not eliminate approximation error past the exact frontier — it makes
-that error **observable and controllable one shell at a time**, which is the actual improvement.
+This replaces rev 1's "anchor and let TD(λ) carry it backward" with explicit backward induction.
+It makes the source of each target and the student fit **inspectable one shell at a time**. It
+does not make error relative to V* observable once a frozen approximate model supplies the
+leaves; only exact-frontier error and fit-to-teacher error are directly measurable.
 
 ### 8.1 Horizon shells
 
@@ -402,7 +543,8 @@ placements**, not the chosen result. The first genuinely new stochastic values a
 
 ### 8.2 Exact shells
 
-With exact solving practical through horizon K, train cumulatively:
+With exact live solving validated through `k_max`, set `K = k_max` as established in §5.5 and
+train the exact afterstate shells cumulatively:
 
 ```
 V_0 = train(SP10 warm start, D_0)
@@ -414,31 +556,61 @@ V_K = train(V_{K-1}, D_0 ∪ … ∪ D_K)
 Joint training is equally valid (labels are noiseless); staging is useful for optimisation
 diagnostics and for detecting the first horizon the network cannot fit.
 
-### 8.3 Beyond brute force — frozen deterministic Bellman backups
+### 8.3 Child closure before parent backup
+
+The sets must be nested in **coverage**, not just in horizon name. A prospective `s ∈ D_h`
+backs up through every placement request reachable during the next turn. Those leaves have
+horizon `h-1`, but most will not occur in sampled trajectories and may not be in the corpus used
+to fit `V_{h-1}`. Backing up `s` immediately would recreate the counterfactual generalisation gap
+from §3.2.
+
+Maintain this invariant: **before computing a target for any retained parent in `D_h`, every
+request leaf used by that parent's full-turn expectimax belongs to the fitted `D_{h-1}` corpus
+for the frozen teacher.** Implement each expansion as two passes:
+
+1. select prospective `D_h` parent roots and enumerate their complete solver-root bundles;
+2. collect and deduplicate the union `C_{h-1}` of all request afterstates used by those bundles;
+3. label missing children in `C_{h-1}` exactly when inside horizon K, otherwise with the frozen
+   `V_{h-2}` Bellman backup and record its provenance;
+4. merge them into `D_{h-1}`, refit on the cumulative corpus, validate, then freeze the resulting
+   `V_{h-1}`;
+5. only then compute targets for the prospective `D_h` parents.
+
+Step 3 relies on the same invariant one shell lower; build or recursively close that child set
+first if necessary. An equivalent implementation may maintain a child-closed nested corpus
+incrementally, but it must assert the invariant rather than assuming horizon membership implies
+coverage. Reservoir limits apply when selecting parents; once a parent is retained, its required
+child bundle is atomic.
+
+### 8.4 Beyond brute force — frozen deterministic Bellman backups
 
 Freeze `V_K`. For `s ∈ D_{K+1}` the next player is about to start a turn; use the existing
-full-turn expectimax with `V_K` at its placement leaves:
+full-turn expectimax with `V_K` at its placement leaves. Continue after each closure/refit:
 
 ```
 y_h(s) = 1 − PreRollExpectimax(V_{h-1}, next_player_turn_after(s))
 V_h    = train(V_{h-1}, D_0 ∪ … ∪ D_h)
 ```
 
-The within-turn chance expectation is **exact**, so these targets carry **zero sampling noise**.
-Their only error is approximation error in the frozen previous shell — which §8.6 measures
-before advancing.
+Dice integration and action maximisation inside this backup are exhaustive and deterministic,
+so `y_h` has **zero Monte Carlo sampling noise conditional on its teacher**. It is not exact past
+K: it inherits the frozen teacher's unknown approximation bias, plus any error from fitting the
+new shell. The checkpoint hash and target version in §4.3 therefore travel with every backed
+label.
 
-### 8.4 Preserve complete counterfactual request sets
+### 8.5 Train losses on the actual decision topology
 
-For every sampled parent, retain all afterstates the solver compares under a shared
-`decision_id`, and train with:
+Train with cardinal BCE against every exact or backed target; this is required because chance
+expectations consume cardinal values. An optional auxiliary pairwise/advantage loss may compare
+requests only within a concrete direct-placement context from §7.2. Never pair all requests in a
+solver-root bundle: many are associated with different dice states and are not alternatives.
 
-- cardinal BCE against the exact or backed-up value (**required** — chance expectations need
-  it); plus optionally
-- an auxiliary pairwise/advantage loss within the decision group, which targets the ordering
-  that actually controls action selection.
+Hold actions compare expected downstream values, not individual leaves. If hold ranking is
+trained directly, derive action values through the stored V0/V1/V2 topology (or differentiate
+through that operator) and apply the auxiliary loss at the hold context. Record regret at that
+same context.
 
-### 8.5 Protect unopened early-game predictions
+### 8.6 Protect unopened early-game predictions
 
 Tail-only fine-tuning of a shared MLP changes outputs at every phase. Two mitigations:
 
@@ -449,7 +621,7 @@ Tail-only fine-tuning of a shared MLP changes outputs at every phase. Two mitiga
 - **Preservation rehearsal (simpler, weaker):** include unopened-horizon positions targeting the
   frozen previous model's prediction. Penalises drift; cannot guarantee invariance.
 
-### 8.6 Batch balance and stopping
+### 8.7 Batch balance, diagnostics and stopping
 
 Naive appending lets the newest shell drown the exact anchor. Starting point:
 
@@ -462,23 +634,54 @@ Naive appending lets the newest shell drown the exact anchor. Starting point:
 The invariant is that **exact tail coverage keeps a fixed meaningful share** as the frontier
 moves back. Refresh roots under improved greedy snapshots (§7.3) after several expansions.
 
-Record per horizon: held-out cardinal error; exact action agreement where available; expected
-exact regret on disagreement; Bellman residual; prediction drift on unopened positions; value
-distribution and saturation; tournament strength at milestones. **Do not assume the curriculum
-should reach the opening** — stop when regret grows uncontrollably, preservation fails, or
-tournament strength stops improving.
+Use different names for different evidence:
+
+- **exact error**, exact action agreement and exact regret are available only through horizon K;
+- **backed-label error** measures how well the student fits its frozen teacher's targets, not
+  error against V*;
+- recomputed frozen-teacher target error and the current model's Bellman residual expose fitting
+  and self-consistency failures;
+- teacher/student disagreement, independent-seed or ensemble disagreement, and one-step versus
+  multi-step backup disagreement expose accumulating instability without claiming ground truth;
+- prediction drift on unopened positions, value distribution/saturation and paired tournaments
+  detect damage that shell losses miss.
+
+On a genuinely complete finite child-closed domain, a global sup-norm fit bound `δ_h` and a
+known previous-shell V* bound `ε_{h-1}` imply the non-expansive Bellman bound
+`ε_h ≤ δ_h + ε_{h-1}`. A sampled held-out set does **not** establish either global premise, so in
+the planned reservoir corpus the true post-frontier V* error remains unknown.
+
+Record these diagnostics before advancing each shell. **Do not assume the curriculum should
+reach the opening** — stop when residuals or ensemble disagreement grow uncontrollably,
+preservation fails, or tournament strength stops improving.
 
 ## 9. Phase 5 — optional self-play consolidation
 
-If a shell-trained model wins as a hybrid, consolidate with ordinary self-play plus:
+If a shell-trained model passes its paired head-to-head gate, consolidate with ordinary
+self-play plus:
 
-- **exact trajectory anchors** — overwrite `g[idx]` in `training_data.cc` with the exact value
-  for every covered trajectory step, leaving the recursion to carry the tail backward;
+- **acquired exact trajectory anchors** — sample a bounded fraction of completed self-play
+  games, solve selected trajectory afterstates with `h <= K` at collection time (up to the last
+  `K+1` afterstates, including `D_0`), attach the values and perspectives to those trajectory
+  steps, then consume them **inside** the reverse TD(λ) pass in
+  `training_data.cc`: convert the placing-player value to team-0 perspective, set
+  `g_team0[idx]` at that index, and only then compute earlier indices so the acquired anchor
+  actually propagates backward;
 - **a fixed exact injection share** in each batch;
 - a **clean replay buffer** (§7.5).
 
-Anchoring and injection must ship together: injection alone puts V* and V^π-flavoured targets on
-overlapping states in the same batch, where they fight.
+Do not define "covered" as merely `horizon <= K`: an offline exact corpus will almost never
+contain the exact new self-play board. A trajectory step is covered only when it was solved and
+the value was attached (or an exact canonical-board lookup actually hit). Choose
+`solve_sample_rate` and `anchor_steps_per_game` from Phase 1's measured solve-time budget, and
+log attempted games, solved steps, anchor fraction, solver CPU-seconds and self-play throughput.
+Unsolved trajectories retain ordinary targets; fixed corpus injection remains the stable exact
+signal for every batch.
+
+The default consolidation experiment uses anchoring and injection together. Injection alone
+mixes V* corpus labels with V^π-flavoured trajectory targets in the same horizon; acquired
+anchors reduce that conflict. If solver throughput leaves the anchor fraction negligible, test a
+tail-target mask or a separate endgame head rather than claiming the consolidation is anchored.
 
 ## 10. Validation
 
@@ -487,11 +690,15 @@ overlapping states in the same batch, where they fight.
 - k=1 agreement with an independent final-turn enumerator;
 - ideally k=2 agreement with an independently *structured* enumerator;
 - Bellman consistency at every recursive node;
+- horizon identity: for every tested `h >= 1`, a `D_h` label equals one minus the next player's
+  live-depth-`h` pre-roll EV; `D_0` equals the terminal result directly;
 - transition probabilities summing to 1;
 - explicit Lucky Yams pre-roll cases (§4.1);
 - terminal values exactly 1 / 0 / 0.5;
 - player-swap symmetry: `V(swapped) = 1 − V(original)`;
-- coefficient-permutation metamorphic tests;
+- terminal column and duel scores checked against an independent reference scorer across the
+  legal coefficient assignments (column permutation is not a symmetry because column rules
+  differ);
 - `GameContext` reconstruction from stored boards;
 - identical results with decidedness enabled and disabled wherever the bound fires.
 
@@ -506,14 +713,32 @@ metamorphic tests matter more.** *(Rev 1 listed high-count MC as a k=3-4 check; 
 
 Sibling afterstates from one solved root are highly correlated, so a random record split puts
 near-identical subtrees on both sides and reports optimistic generalisation. **Split by
-originating root game / root position before subtree expansion**, deduplicate across splits by
-canonical board hash, and separate human-game roots by whole game.
+originating root game / root position before subtree expansion**, and separate human-game roots
+by whole game. Child closure can still make two roots share a canonical descendant: assign
+connected components of the root↔canonical-child graph to one split, or drop a whole colliding
+root bundle from one side. Do not delete just the duplicate child, because that would break the
+bundle's closure invariant. The canonical key must include every serialized board field plus
+perspective, game variant and ruleset/scoring version; board cells alone are not sufficient.
 
 ### 10.4 Decision-aware metrics
 
 Cardinal BCE/RMSE alone is not enough. Also track best-action agreement; mean and percentile
 regret of model-selected actions; expectimax output error at the parent root; calibration by
 remaining horizon and value bucket.
+
+### 10.5 Corpus and backup invariants
+
+- Every leaf consumed while backing up a retained `D_h` parent is present in the fitted,
+  frozen `D_{h-1}` stage (§8.3).
+- Reconstructing every stored placement context through `req_map`/`scratch_map` yields exactly
+  one applicable request per legal cell; reconstructing hold contexts reproduces V0/V1/V2 and
+  pre-roll EV bit-for-bit within the numeric tolerance.
+- Auxiliary comparisons contain only actions that are direct alternatives in their recorded
+  context.
+- Exact records have no teacher hash; backed records have a resolvable checkpoint hash and
+  child-corpus manifest, plus matching generation/target versions. Mixed backed-target versions
+  fail loading by default.
+- Corpus splits remain disjoint after child closure, with every retained root bundle complete.
 
 ## 11. Measurement — what counts and what lies
 
@@ -531,10 +756,13 @@ Opposite sign, both nominally significant. Three proxies agreed; all three were 
 
 ### 11.2 Exact held-out error is the mid-training signal
 
-Unbiased, essentially noiseless, and it directly measures whether the intended mechanism
-engaged. Per-checkpoint tournaments are *not* the alternative — at 5000 games SE is 0.7pp
-against real run-to-run variance nearer ±2pp, too noisy to act on and too expensive to run
-often. This splits "mechanism never engaged" from "mechanism worked but did not convert".
+Exact labels are noiseless, and a root-held-out estimate is unbiased for its **declared root
+sampling distribution**. It is not automatically an unbiased estimate of gameplay-distribution
+error, nor do backed-label holdouts measure V* past horizon K. Within those limits it directly
+measures whether the exact fitting mechanism engaged. Per-checkpoint tournaments are *not* the
+alternative — at 5000 games SE is 0.7pp against real run-to-run variance nearer ±2pp, too noisy
+to act on and too expensive to run often. This splits "mechanism never engaged" from
+"mechanism worked but did not convert".
 
 ### 11.3 Heuristic eval is a smoke detector, not a thermometer
 
@@ -542,11 +770,13 @@ Keep it for collapse detection. Do not scale injection up because it rises or ab
 is flat: it showed +4.3pp on selfplay12 where the true head-to-head gain was +0.69pp, and it got
 the *sign* wrong on Group H.
 
-### 11.4 `rollout_calibration` headroom will RISE, by construction
+### 11.4 `rollout_calibration` headroom may rise; that is not automatically a regression
 
 It scores against `p_emp` from rollouts under the net's own policy — V^π. Training toward V*
-moves the net away from that target deliberately. **Rising headroom is expected here and is not
-a regression.**
+changes both the evaluator and, as the policy improves, V^π itself. On the states the tool
+samples, V* and the new V^π may move closer or farther apart, and the state distribution may
+also change. Headroom can therefore rise or fall; a rise is compatible with the intended
+mechanism but is neither guaranteed nor sufficient evidence of success.
 
 ### 11.5 Why §1's endgame finding is trustworthy
 
@@ -577,8 +807,8 @@ uniforms give a valid coupling. This tightens the error bar on **every** future 
 the exact value — removes tail policy bias and rollout variance at once.
 
 **13.2 Search-improved expert iteration.** Run `mc_bot` as a stronger teacher, retain complete
-candidate groups, distil improved decisions as an auxiliary policy/ranking target. Exact leaves
-make the teacher far better defined.
+solver-root bundles and concrete decision contexts, and distil improved decisions as an
+auxiliary policy/ranking target. Exact leaves make the teacher far better defined.
 
 **13.3 Active exact-root selection.** Solving is expensive; prefer roots with checkpoint
 disagreement, small predicted action gaps, high model uncertainty, large NN-vs-MC disagreement,
@@ -591,29 +821,37 @@ it in; if it fails, the base bot is untouched. If the product goal is win rate a
 rather than minimax strength, the human histories could eventually train an opponent model —
 V* remains right for absolute strength, but an opponent-conditioned policy is more exploitative.
 
-## 14. Corrections made in rev 2
+## 14. Corrections incorporated through rev 4
 
 Recorded so they are not re-derived or re-argued.
 
-| # | Rev 1 claim | Status |
+| # | Earlier claim | Status |
 |---|---|---|
 | 1 | `pre_roll_ev` can be reused as-is for exact values | **Wrong.** Lucky Yams bypasses the DP (§4.1). Phase 0 blocker. |
 | 2 | Decidedness bound may assume final raw ≥ current raw | **Wrong.** `placement.cc:48-68` retroactively destroys SS/LS (§5.3). |
 | 3 | Harvesting gives 10⁶-10⁷ positions from a few thousand roots | **Wrong by ~3 orders.** That is tens of roots (§7.1). |
-| 4 | Online generation is strictly better than offline | **Wrong.** Exact values never go stale; offline is better for controlled first experiments (§7.3). |
+| 4 | Online generation is strictly better than offline | **Wrong.** Exact records remain valid for a fixed ruleset; offline is better for controlled first experiments (§7.3). |
 | 5 | A biased MC teacher leaves the fixed point unchanged | **Too strong.** True for same-policy rollouts; stronger search supports expert iteration (§2). |
 | 6 | `greedy(V*)` is optimal by construction | **Needs a condition** — only if V* is fitted over the action-relevant afterstate distribution (§3.2). |
 | 7 | TD(λ) propagation is the mechanism | **Demoted.** It anchors sampled trajectories only; retrograde FVI is primary (§8), TD anchoring is consolidation (§9). |
 | 8 | High-count MC validates the solver at k=3-4 | **Wrong.** MC under SP10 estimates V^π, not V* (§10.2). |
 | 9 | Hybrid tournament is a lower bound on the training prize | **Not a bound either way** (§6.1). |
+| 10 | A solver request buffer is one decision group | **Wrong.** It is a shared leaf table under many placement and hold contexts (§7.2). |
+| 11 | Same-horizon children are covered by the previous shell | **Not implied.** Retained parents require explicit child closure before backup (§8.3). |
+| 12 | Post-frontier error is observable shell by shell | **Too strong.** Fit-to-teacher is observable; V* error is not generally observable past K (§8.7). |
+| 13 | Every stored label is permanently fresh | **Only exact labels are.** Bellman backups depend on a versioned frozen teacher and child set (§4.3). |
+| 14 | `rollout_calibration` headroom must rise | **Wrong.** It can move either way as the policy and sampled distribution change (§11.4). |
+| 15 | Validated live depth `k_max` implies exact frontier `K=k_max-1` | **Wrong.** Its leaves are in `D_{k_max-1}`, but its pre-roll value labels `D_{k_max}`; hence `K=k_max` (§5.5). |
 
-### A caveat that still does NOT apply
+### The Group H caveat changes form; it does not disappear
 
 Group H sharpened the net's estimate of **V^π**, and refining V^π cannot move the policy at a
 fixed point — the fixed-point condition *is* `π = greedy(V^π)`. That is why three proxies could
-improve while Elo fell. This design trains toward **V\***, so the "calibration may not convert
-to ranking" objection does not transfer. The Group H *gating* lesson (§11.1) stands in full — it
-is about which instrument decides, not about whether the mechanism can work.
+improve while Elo fell. This design trains toward **V\***, so that specific V^π fixed-point
+explanation does not transfer. But finite coverage, finite capacity and optimisation error still
+allow exact-corpus BCE to improve without improving the action rankings that matter under
+expectimax. Complete decision topology, exact regret and paired tournaments are therefore
+mandatory; calibration alone still does not decide deployment.
 
 ## 15. Implementation order
 
@@ -624,10 +862,12 @@ Phase 1  exact solver k=1 (independent oracle) -> k=2, k=3;
          Bellman/symmetry/rules/context tests; benchmark k=1..5
 Phase 2  hybrid tournaments k=1,2,3; human-game exact-regret audit;
          bounded counterfactual-regret probe  ->  DECISION GATE (§6.4)
-Phase 3  fixed offline corpus: decision groups, split-by-root, reservoir
-Phase 4  retrograde curriculum: exact shells -> frozen Bellman backups,
-         preservation, greedy refresh, per-shell stopping criteria
-Phase 5  optional self-play consolidation with exact anchors, clean buffer
+Phase 3  fixed offline corpus: solver-root topology, label provenance,
+         split-by-root, child-atomic reservoir
+Phase 4  retrograde curriculum: exact shells -> close child coverage ->
+         freeze/refit -> parent backups; preservation and honest diagnostics
+Phase 5  optional self-play consolidation with sampled online exact solves,
+         fixed exact injection and a clean buffer
 ```
 
 Phase 2 gates Phases 3-5. Phase 1 has standalone value regardless: a validated tablebase can be
