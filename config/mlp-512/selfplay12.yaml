@@ -34,8 +34,40 @@
 #
 # Tensor is V2 (1010, Group G). The distilled student is already at that
 # layout, so --checkpoint loads it directly with no widening.
+#
+# ---------------------------------------------------------------------------
+# EXTENSION 500k -> 800k  (2026-08-05)
+#
+# The 500k endpoint HAS been gated. logs/tournaments/500k_raw.json (10 bots,
+# 5000 games/matchup, 225k games) gives RunB-500k vs SP10-500k = 47.96% +/-1.38,
+# CI [46.58, 49.34] — on the "<48% = 512 is worse" line, excluding 52%. Over the
+# whole run the net moved +0.69pp against a fixed reference (D-70k 47.27% ->
+# 47.96%), i.e. it never recovered its own distillation deficit. Marginal return
+# at the endpoint is nil: b500 vs b475 = 50.80% +/-1.39, not significant.
+#
+# The heuristic-V2 eval curve disagrees — it showed +4.3pp (0.7757 -> 0.8199) and
+# was still rising at 500k. That curve is the unreliable one, exactly as lines
+# 6-8 of this header warned; the tournament is the measurement of record.
+#
+# This extension runs anyway, as a deliberate test of the eval curve's claim.
+# num_steps is ABSOLUTE (training_loop.cc:260 loops while training_step_ <
+# num_steps) and resume restores training_step_ = 500000, so 800000 == 300k more
+# steps, ~11.3 h at the observed 56.7 min/25k.
+#
+# PREDICTION ON RECORD: ~49-50% vs SP10-500k, i.e. the "~50% = recovered the
+# distillation deficit only; no capacity gain" bucket of the decision rule above.
+# Clearing 52% would falsify the reading of the gate and revive the width
+# hypothesis. Re-run the same round robin at 800k and compare.
+#
+# Note the back-off is near-inert here: lr_backoff_history_ is NOT restored on
+# resume, so it needs 6 evals (150k steps) to refill the window before the
+# plateau test can fire, then 3 non-improving windows (75k) — earliest possible
+# back-off is ~225k into a 300k extension. And the LR itself comes from the
+# serialized optimizer (trainer.cc:372-379), NOT from learning_rate: below, so
+# editing that field would have no effect on a resume.
+# ---------------------------------------------------------------------------
 
-num_steps: 500000
+num_steps: 800000
 
 training:
   replay_capacity: 1000000
