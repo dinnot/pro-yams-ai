@@ -97,6 +97,7 @@ struct Options {
     uint64_t seed = 1701;
     bool lucky_yams = true;
     bool rule_choice_set = false;
+    bool resume = false;
 };
 
 void usage() {
@@ -124,7 +125,8 @@ void usage() {
         << "                           instead of rounds over positions; 0 = off\n"
         << "  --backup-chunk N         positions per backup forward batch, default 512\n"
         << "  --tensor-threads N       materialisation workers\n"
-        << "  --seed N                 default 1701\n";
+        << "  --seed N                 default 1701\n"
+        << "  --resume                 continue from the deepest shell_<k> in --out\n";
 }
 
 Options parse_options(int argc, char** argv) {
@@ -155,6 +157,7 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--backup-chunk") opt.backup_chunk = std::stoi(next("--backup-chunk"));
         else if (arg == "--tensor-threads") opt.tensor_threads = std::stoi(next("--tensor-threads"));
         else if (arg == "--seed") opt.seed = std::stoull(next("--seed"));
+        else if (arg == "--resume") opt.resume = true;
         else if (arg == "--lucky-yams") { opt.lucky_yams = true; opt.rule_choice_set = true; }
         else if (arg == "--no-lucky-yams") { opt.lucky_yams = false; opt.rule_choice_set = true; }
         else if (arg == "-h" || arg == "--help") { usage(); std::exit(0); }
@@ -388,9 +391,9 @@ int main(int argc, char** argv) {
             throw std::runtime_error("PRO_YAMS_NO_DP must be unset: it changes tensor features");
         }
         const std::filesystem::path out(opt.out);
-        if (std::filesystem::exists(out) &&
+        if (!opt.resume && std::filesystem::exists(out) &&
             std::filesystem::directory_iterator(out) != std::filesystem::directory_iterator{}) {
-            throw std::runtime_error("--out must be a new or empty directory");
+            throw std::runtime_error("--out must be a new or empty directory (or pass --resume)");
         }
         std::filesystem::create_directories(out);
         torch::set_num_threads(std::min(opt.tensor_threads, 6));
@@ -430,36 +433,11 @@ int main(int argc, char** argv) {
         }
         std::cout << "Pool holds " << pool_records.size() << " records\n";
 
-        std::mt19937_64 rng(opt.seed);
-        Json report;
-        report["tool"] = "endgame_propagate";
-        report["git"] = endgame_tool::git_identity();
-        report["input_checkpoint"] = std::filesystem::absolute(opt.checkpoint).string();
-        report["pool"] = std::filesystem::absolute(pool_dir).string();
-        report["device"] = device.is_cuda() ? "cuda" : "cpu";
-        report["shells"] = Json::array();
-
-        std::vector<float> position_states, retention_states;
-        // Rolling retention: one entry per marched shell, dropped once it falls
-        // out of the window. Targets are what that shell was fitted to, so this
-        // is self-distillation -- it preserves behaviour, it cannot improve it.
-        struct MarchedShell {
-            int shell = 0;
-            std::vector<Position> positions;
-            std::vector<double> targets;
-            std::vector<float> states;
-        };
-        std::deque<MarchedShell> marched;
-        std::vector<double> targets;
-        std::vector<float> batch_states(static_cast<size_t>(opt.batch_size) * cfg.input_size);
-        std::vector<double> batch_targets(static_cast<size_t>(opt.batch_size));
-
-        for (int shell = opt.shell_from; shell <= opt.shell_to; ++shell) {
-            const auto shell_started = std::chrono::steady_clock::now();
-            // Positions at this shell: every record the pool holds there, plus
-            // the children of everything one shell deeper. The second source is
-            // what supplies counterfactual coverage -- the placements the policy
-            // rejected -- which is exactly what the next shell's backup queries.
+        // Positions at shell k: the pool's own records there, plus the children
+        // of everything one shell deeper. The second source supplies the
+        // counterfactual coverage -- the placements the policy rejected -- which
+        // is what the next shell's backup will query.
+        auto collect_positions = [&](int shell) {
             std::vector<Position> positions;
             for (const CorpusRecord& record : pool_records) {
                 if (record.horizon == shell) {
@@ -487,6 +465,84 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            return positions;
+        };
+
+        std::mt19937_64 rng(opt.seed);
+        Json report;
+        report["tool"] = "endgame_propagate";
+        report["git"] = endgame_tool::git_identity();
+        report["input_checkpoint"] = std::filesystem::absolute(opt.checkpoint).string();
+        report["pool"] = std::filesystem::absolute(pool_dir).string();
+        report["device"] = device.is_cuda() ? "cuda" : "cpu";
+        report["shells"] = Json::array();
+
+        std::vector<float> position_states, retention_states;
+        // Rolling retention: one entry per marched shell, dropped once it falls
+        // out of the window. Targets are what that shell was fitted to, so this
+        // is self-distillation -- it preserves behaviour, it cannot improve it.
+        struct MarchedShell {
+            int shell = 0;
+            std::vector<Position> positions;
+            std::vector<double> targets;
+            std::vector<float> states;
+        };
+        std::deque<MarchedShell> marched;
+        std::vector<double> targets;
+        std::vector<float> batch_states(static_cast<size_t>(opt.batch_size) * cfg.input_size);
+        std::vector<double> batch_targets(static_cast<size_t>(opt.batch_size));
+
+        int start_shell = opt.shell_from;
+        if (opt.resume) {
+            int deepest = -1;
+            for (const auto& entry : std::filesystem::directory_iterator(out)) {
+                const std::string name = entry.path().filename().string();
+                if (name.rfind("shell_", 0) != 0 || entry.path().extension() != ".model") continue;
+                deepest = std::max(deepest, std::stoi(name.substr(6, name.size() - 12)));
+            }
+            if (deepest >= 0) {
+                const std::filesystem::path stem = out / ("shell_" + std::to_string(deepest));
+                int resumed_step = 0; double t = 0.0, e = 0.0;
+                student.load_checkpoint(stem.string(), resumed_step, t, e,
+                                        /*strict_optimizer=*/true);
+                start_shell = deepest + 1;
+                std::cout << "Resuming from " << stem.filename().string() << " at shell D_"
+                          << start_shell << "\n";
+                if (std::filesystem::exists(out / "propagate_report.json")) {
+                    report = endgame_tool::load_json(out / "propagate_report.json");
+                    report["resumed_from_shell"] = deepest;
+                }
+                // The rolling window lives only in memory, so rebuild it from
+                // the shells just behind the resume point. Retention is
+                // self-distillation against current behaviour, so backing those
+                // shells up with the resumed student is the right reconstruction
+                // rather than an approximation of stale targets.
+                for (int back = std::max(opt.shell_from, start_shell - opt.retention_window);
+                     back < start_shell && opt.retention_window > 0; ++back) {
+                    MarchedShell entry;
+                    entry.shell = back;
+                    entry.positions = collect_positions(back);
+                    if (entry.positions.empty()) continue;
+                    std::shuffle(entry.positions.begin(), entry.positions.end(), rng);
+                    cap_in_place(entry.positions, static_cast<size_t>(opt.retention_per_shell));
+                    backup_pass(entry.positions, student.model_mut(), student.model_mut(),
+                                device, tables, cfg.input_size, opt.backup_chunk,
+                                opt.tensor_threads, entry.targets);
+                    materialize(entry.positions, tables, cfg.input_size, opt.tensor_threads,
+                                entry.states);
+                    marched.push_back(std::move(entry));
+                    std::cout << "  rebuilt retention for D_" << back << "\n" << std::flush;
+                }
+            }
+        }
+
+        for (int shell = start_shell; shell <= opt.shell_to; ++shell) {
+            const auto shell_started = std::chrono::steady_clock::now();
+            // Positions at this shell: every record the pool holds there, plus
+            // the children of everything one shell deeper. The second source is
+            // what supplies counterfactual coverage -- the placements the policy
+            // rejected -- which is exactly what the next shell's backup queries.
+            std::vector<Position> positions = collect_positions(shell);
             if (positions.empty()) {
                 throw std::runtime_error("no positions available at shell " +
                                          std::to_string(shell));
