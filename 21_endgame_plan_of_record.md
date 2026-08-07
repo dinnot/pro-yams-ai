@@ -79,16 +79,29 @@ while validation had gone flat. Nothing plateaued; the run simply stopped mid-de
 Test: one shell, `--min-horizon 6 --max-horizon 6`, 40,000 steps.
 
 - training KL → ~0, validation stalls → **generalization/data limit**; more capacity hurts
-- training KL stalls well above 0 → **capacity or identifiability**; go to 4.2 and 4.3
+- training KL stalls well above 0 → **capacity**, since §4.2 has ruled out identifiability
 
 Cheapest test on the list — a full 7-stage run is 136 seconds. Needs a purpose-built
 diagnostic corpus with its own spec; do not weaken the spec guard to run it.
 
-**4.2 Does the tensor determine `V*`?** If two boards with different `V*` produce the same
-input tensor, the error on that pair is irreducible for *any* network. Test: hash the input
-tensors of the 189,389 validation records, look for collisions with differing targets.
-Note SP10 uses a 986-wide tensor and RunB-512 uses 1010 — the answer may differ between
-them.
+**4.2 Does the tensor determine `V*`? — ANSWERED 2026-08-07: yes.**
+`endgame_identifiability` generates every exact record's tensor, hashes it, and re-checks
+every candidate group byte-for-byte so a 64-bit collision cannot be misread as a real one.
+
+```text
+                 validation      train
+records            189,389    1,887,262
+collisions               0            0
+irreducible KL         0.0          0.0
+```
+
+At SP10's 986-wide input, **not one pair of positions with different `V*` shares a tensor**
+— across 2.08M exact records. Identifiability imposes no floor at all, so a sufficiently
+large network could in principle reach zero error. Nothing wider needs testing: 1010 is a
+superset of 986's features and can only separate more.
+
+This removes one of the three explanations for the ~0.016 residual. It is capacity or
+optimisation, which makes §4.1 the decisive test rather than one of three.
 
 **4.3 Is capacity the ceiling?** Only ask after 4.1 and 4.2. If yes, `checkpoints/mlp-512/
 selfplay12` (RunB-800k, 3×512, tensor 1010) is available.
