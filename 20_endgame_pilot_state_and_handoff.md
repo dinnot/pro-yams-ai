@@ -308,11 +308,16 @@ PY
 
 Expect the §2 table: all shells at 85.0%, 1,604,176 undecided exact records.
 
-### 7.3 Commit before training
+### 7.3 Commit before training — DONE 2026-08-07
 
-The corpus manifest currently records `git.dirty: true`, so the artifact cannot be tied to a
-commit. Commit the branch (`feat/tensor-v3-risk-features-and-lr-backoff`) before training so the
-trained checkpoint's provenance points at something reproducible.
+The pilot is committed on `feat/tensor-v3-risk-features-and-lr-backoff` as `640d57b` (exact
+pre-roll EV), `46aca15` (trainer), `c0254ae` (endgame library, tools, tests) and `4574f83`
+(these docs), with the full suite green at 16/16.
+
+The corpus manifest still records `git: {commit: bfc1d29, dirty: true}`, and cannot be fixed
+retroactively. That dirty tree *is* `c0254ae`'s tree for every file the generator depends on —
+no `src/endgame` or `src/tools/endgame_*` file changed after generation — so the corpus is
+reproducible from `c0254ae`. The training run will record a clean commit.
 
 ### 7.4 Train
 
