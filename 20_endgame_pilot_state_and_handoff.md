@@ -332,8 +332,13 @@ ctest --test-dir build --output-on-failure          # expect 16/16
   --steps-per-stage 4000 --batch-size 8192 --learning-rate 0.0001 \
   --eval-every 500 --eval-chunk 8192 --eval-cap-per-pool 50000 \
   --tensor-threads 24 --max-preservation-p95 0.20 --max-record-repeat 100 \
+  --max-decided-mae-ratio 1.5 \
   --seed 1701 --out checkpoints/endgame_pilot/sp10_500k_k7_64k
 ```
+
+`--max-decided-mae-ratio` is optional in the experiment spec: corpora prepared before the gate
+existed default it rather than being invalidated, but a spec that declares it makes it binding
+like every other argument.
 
 Every argument must match `artifacts/endgame_pilot/experiment_spec.json` or the trainer refuses
 to start — deliberately, so nobody fishes for hyperparameters after seeing results. Changing any
@@ -354,6 +359,9 @@ Needs ~16 GB RAM for tensor materialisation (45 GB free).
 - `cumulative_repeats_by_shell` — should end at ≤100 everywhere. If not, the budget allocator is
   wrong again.
 - `batch_counts` — expect roughly D_1 5.7%, D_2 21%, D_3 31%, D_4–D_6 50%, D_7 12.7% newest.
+- `exact_validation_by_decidedness` and each shell's `by_decidedness` — the split that the first
+  run lacked. Undecided MAE should fall; decided MAE is the one that quietly rose 2.2× last time
+  (§11.3). `decided_ok` false anywhere means the gate caught it.
 
 ### 7.6 Then tournament (the only real gate)
 
@@ -425,8 +433,12 @@ newest share. Beyond that:
 6. **Doc 19 is untouched** and still assumes dense complete groups. Any closure run must
    prep with `--undecided-fraction 0 --keep-duplicates`; the pool already keeps everything
    except `D_0`, which a closure pass rebuilds with one `compute_duel` per leaf.
-7. **Guard the decided half.** §11.3 — the fine-tune regressed decided-position accuracy 2.2×
-   and nothing in the training loop was watching. Preservation covers horizon > K only.
+7. ~~**Guard the decided half.**~~ — **done.** The trainer now splits every exact evaluation
+   into decided/undecided (pooled and per shell), records the baseline's own decided MAE as a
+   budget, and refuses to accept a checkpoint that exceeds it by more than
+   `--max-decided-mae-ratio` (default 1.5), exactly as it refuses one that breaks preservation.
+   Failing evals print `!` next to `dec-mae current/budget`; a stage where nothing passes is
+   marked `acceptance_ambiguous` and falls back to `_final`.
 8. **Lower the learning rate.** Every stage's best checkpoint lands at step 500–2000 of 4000.
    Now cheap to test: re-prep costs seconds (§12).
 

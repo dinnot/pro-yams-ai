@@ -56,6 +56,9 @@ struct Options {
     int tensor_threads = std::max(1u, std::thread::hardware_concurrency());
     double learning_rate = 1e-4;
     double max_preservation_p95 = 0.20;
+    // Ratio, not an absolute: the acceptable decided error depends on how good
+    // the baseline already is, and §3.1 puts this checkpoint at MAE 0.0029.
+    double max_decided_mae_ratio = 1.5;
     double max_record_repeat = 100.0;
     uint64_t seed = 1701;
 };
@@ -99,6 +102,8 @@ void usage() {
         << "  --eval-cap-per-pool N   default 50000, 0 means unlimited\n"
         << "  --tensor-threads N      tensor materialization workers\n"
         << "  --max-preservation-p95 X default 0.20\n"
+        << "  --max-decided-mae-ratio X reject a checkpoint whose decided-position MAE\n"
+        << "                          exceeds the baseline's by this factor, default 1.5\n"
         << "  --max-record-repeat X   per-stage cap on how often one record is drawn, default 100\n"
         << "  --seed N                default 1701\n";
 }
@@ -125,6 +130,7 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--eval-cap-per-pool") opt.eval_cap_per_pool = std::stoi(next("--eval-cap-per-pool"));
         else if (arg == "--tensor-threads") opt.tensor_threads = std::stoi(next("--tensor-threads"));
         else if (arg == "--max-preservation-p95") opt.max_preservation_p95 = std::stod(next("--max-preservation-p95"));
+        else if (arg == "--max-decided-mae-ratio") opt.max_decided_mae_ratio = std::stod(next("--max-decided-mae-ratio"));
         else if (arg == "--max-record-repeat") opt.max_record_repeat = std::stod(next("--max-record-repeat"));
         else if (arg == "--seed") opt.seed = std::stoull(next("--seed"));
         else if (arg == "-h" || arg == "--help") { usage(); std::exit(0); }
@@ -137,7 +143,7 @@ Options parse_options(int argc, char** argv) {
     if (opt.steps_per_stage <= 0 || opt.batch_size < 4 || opt.eval_every <= 0 ||
         opt.eval_chunk <= 0 || opt.tensor_threads <= 0 || opt.learning_rate <= 0.0 ||
         opt.max_record_repeat < 1.0 || opt.max_preservation_p95 < 0.0 ||
-        opt.max_preservation_p95 > 1.0) {
+        opt.max_preservation_p95 > 1.0 || opt.max_decided_mae_ratio < 1.0) {
         throw std::runtime_error("training counts and rates must be positive");
     }
     if (opt.baseline_config.empty()) {
@@ -452,6 +458,50 @@ Json stats_json(const EvalStats& stats) {
                 {"saturated_high", stats.saturated_high}};
 }
 
+// ---------------------------------------------------------------------------
+// Decided / undecided split.
+//
+// The two halves of the tail fail in different ways, and the pilot's first run
+// showed why that matters: exact supervision closed 20-55% of the reducible
+// undecided error while regressing decided-position MAE 2.2x (doc 20 §11.3).
+// Nothing in this loop measured the second number, so the trade was only
+// visible afterwards, by hand, through endgame_decided_probe. Preservation
+// does not cover it — that pool is horizon > K by construction, and this
+// damage is inside the tail.
+// ---------------------------------------------------------------------------
+struct DecidednessStats {
+    EvalStats decided;
+    EvalStats undecided;
+};
+
+std::vector<const CorpusRecord*> filter_decidedness(
+    const std::vector<const CorpusRecord*>& records, bool want_decided) {
+    std::vector<const CorpusRecord*> out;
+    for (const CorpusRecord* record : records) {
+        if (endgame::corpus_record_is_decided(*record) == want_decided) {
+            out.push_back(record);
+        }
+    }
+    return out;
+}
+
+DecidednessStats evaluate_by_decidedness(
+    ProYamsNet& model, torch::Device device,
+    const std::vector<const CorpusRecord*>& records, const Dataset& dataset,
+    int input_width, int chunk_size) {
+    DecidednessStats out;
+    out.decided = evaluate(model, device, filter_decidedness(records, true),
+                           dataset, input_width, chunk_size);
+    out.undecided = evaluate(model, device, filter_decidedness(records, false),
+                             dataset, input_width, chunk_size);
+    return out;
+}
+
+Json decidedness_json(const DecidednessStats& stats) {
+    return Json{{"decided", stats_json(stats.decided)},
+                {"undecided", stats_json(stats.undecided)}};
+}
+
 template <typename RNGType>
 void sample_pool(const std::vector<const CorpusRecord*>& pool, int count,
                  RNGType& rng, std::vector<const CorpusRecord*>& out) {
@@ -629,6 +679,12 @@ void validate_planned_training(const Json& manifest, const Options& opt,
                      opt.max_preservation_p95) ||
         !same_double(planned.at("max_record_repeat").get<double>(),
                      opt.max_record_repeat) ||
+        // Optional: specs written before the decided gate existed do not carry
+        // it, and defaulting is preferable to invalidating those corpora. When
+        // a spec does declare it, it is binding like every other argument.
+        !same_double(planned.value("max_decided_mae_ratio",
+                                   opt.max_decided_mae_ratio),
+                     opt.max_decided_mae_ratio) ||
         planned.at("seed").get<uint64_t>() != opt.seed) {
         throw std::runtime_error(
             "trainer arguments differ from the corpus experiment preflight spec");
@@ -813,6 +869,7 @@ int main(int argc, char** argv) {
                                     {"tensor_materialization_bytes",
                                      dataset.states.size() * sizeof(float)},
                                     {"max_preservation_p95", opt.max_preservation_p95},
+                                    {"max_decided_mae_ratio", opt.max_decided_mae_ratio},
                                     {"max_record_repeat", opt.max_record_repeat},
                                     {"loss_function", "bce"},
                                     {"output_activation", "sigmoid"}};
@@ -855,6 +912,17 @@ int main(int argc, char** argv) {
             const EvalStats baseline_exact = evaluate(
                 baseline.model_mut(), device, valid_exact, dataset,
                 checkpoint_cfg.input_size, opt.eval_chunk);
+            const DecidednessStats baseline_decidedness =
+                evaluate_by_decidedness(baseline.model_mut(), device, valid_exact,
+                                        dataset, checkpoint_cfg.input_size,
+                                        opt.eval_chunk);
+            // The gate is relative to the baseline on this stage's own pool, so
+            // it tracks whatever shells are in scope rather than a global number.
+            const double decided_mae_budget =
+                baseline_decidedness.decided.count == 0
+                    ? std::numeric_limits<double>::infinity()
+                    : baseline_decidedness.decided.mean_abs_error *
+                          opt.max_decided_mae_ratio;
             Json baseline_by_horizon = Json::object();
             for (int eval_h = min_horizon; eval_h <= h; ++eval_h) {
                 const auto selected = capped(
@@ -895,6 +963,9 @@ int main(int argc, char** argv) {
                                           {"older", old_count},
                                           {"preservation", preserve_count}};
             stage["baseline_exact_validation"] = stats_json(baseline_exact);
+            stage["baseline_exact_validation_by_decidedness"] =
+                decidedness_json(baseline_decidedness);
+            stage["decided_mae_budget"] = decided_mae_budget;
             stage["baseline_exact_validation_by_horizon"] =
                 std::move(baseline_by_horizon);
             stage["examples_consumed"] =
@@ -957,10 +1028,18 @@ int main(int argc, char** argv) {
                         const auto selected = capped(
                             dataset.valid_exact[static_cast<size_t>(eval_h)],
                             opt.eval_cap_per_pool);
-                        exact_by_horizon[std::to_string(eval_h)] = stats_json(
+                        Json shell = stats_json(
                             evaluate(trainer.model_mut(), device, selected, dataset,
                                      checkpoint_cfg.input_size, opt.eval_chunk));
+                        shell["by_decidedness"] = decidedness_json(
+                            evaluate_by_decidedness(
+                                trainer.model_mut(), device, selected, dataset,
+                                checkpoint_cfg.input_size, opt.eval_chunk));
+                        exact_by_horizon[std::to_string(eval_h)] = std::move(shell);
                     }
+                    const DecidednessStats decidedness = evaluate_by_decidedness(
+                        trainer.model_mut(), device, valid_exact, dataset,
+                        checkpoint_cfg.input_size, opt.eval_chunk);
                     Json training_audit;
                     training_audit["newest_exact"] = stats_json(evaluate(
                         trainer.model_mut(), device, audit_newest, dataset,
@@ -975,6 +1054,14 @@ int main(int argc, char** argv) {
                         checkpoint_cfg.input_size, opt.eval_chunk));
                     const bool preservation_ok =
                         preserve.p95_abs_error <= opt.max_preservation_p95;
+                    // Exact supervision can buy undecided accuracy by selling
+                    // decided accuracy; the first pilot run did exactly that and
+                    // the tournament came back a coin flip. A checkpoint that has
+                    // forgotten the half it already knew is not an improvement,
+                    // whatever its pooled BCE says.
+                    const bool decided_ok =
+                        decidedness.decided.count == 0 ||
+                        decidedness.decided.mean_abs_error <= decided_mae_budget;
                     const bool improved_exact_unconstrained =
                         exact.bce < best_exact_unconstrained_bce;
                     if (improved_exact_unconstrained) {
@@ -984,7 +1071,8 @@ int main(int argc, char** argv) {
                             best_exact_unconstrained_stem.string(), global_step,
                             0.0, 0.0);
                     }
-                    const bool improved = preservation_ok && exact.bce < best_bce;
+                    const bool improved =
+                        preservation_ok && decided_ok && exact.bce < best_bce;
                     if (improved) {
                         best_bce = exact.bce;
                         best_step = global_step;
@@ -998,6 +1086,9 @@ int main(int argc, char** argv) {
                              {"exact_validation", stats_json(exact)},
                              {"exact_validation_by_horizon",
                               std::move(exact_by_horizon)},
+                             {"exact_validation_by_decidedness",
+                              decidedness_json(decidedness)},
+                             {"decided_ok", decided_ok},
                              {"preservation_validation", stats_json(preserve)},
                              {"preservation_ok", preservation_ok},
                              {"saved_best_exact_unconstrained",
@@ -1005,6 +1096,10 @@ int main(int argc, char** argv) {
                              {"saved_best", improved}});
                     std::cout << "D_" << h << " step " << local_step << "/" << steps
                               << " train " << last_train_loss << " valid " << exact.bce
+                              << " undec-mae " << decidedness.undecided.mean_abs_error
+                              << " dec-mae " << decidedness.decided.mean_abs_error
+                              << "/" << decided_mae_budget
+                              << (decided_ok ? "" : "!")
                               << " preserve-p95 " << preserve.p95_abs_error
                               << (improved ? " *" : "") << "\n" << std::flush;
                 }
