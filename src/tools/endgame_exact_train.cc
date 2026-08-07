@@ -60,6 +60,10 @@ struct Options {
     // Ratio, not an absolute: the acceptable decided error depends on how good
     // the baseline already is, and §3.1 puts this checkpoint at MAE 0.0029.
     double max_decided_mae_ratio = 1.5;
+    // Share of every batch reserved for preservation. The default 0.25 is what
+    // batch/2 newest + batch/4 older leaves over; exposing it makes the
+    // preservation term's contribution to the validation floor measurable.
+    double preservation_share = 0.25;
     double max_record_repeat = 100.0;
     uint64_t seed = 1701;
 };
@@ -103,6 +107,8 @@ void usage() {
         << "  --eval-cap-per-pool N   default 50000, 0 means unlimited\n"
         << "  --tensor-threads N      tensor materialization workers\n"
         << "  --max-preservation-p95 X default 0.20\n"
+        << "  --preservation-share X  fraction of each batch held for preservation,\n"
+        << "                          default 0.25; 0 disables the leash entirely\n"
         << "  --max-decided-mae-ratio X reject a checkpoint whose decided-position MAE\n"
         << "                          exceeds the baseline's by this factor, default 1.5\n"
         << "  --max-record-repeat X   per-stage cap on how often one record is drawn, default 100\n"
@@ -132,6 +138,7 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--tensor-threads") opt.tensor_threads = std::stoi(next("--tensor-threads"));
         else if (arg == "--max-preservation-p95") opt.max_preservation_p95 = std::stod(next("--max-preservation-p95"));
         else if (arg == "--max-decided-mae-ratio") opt.max_decided_mae_ratio = std::stod(next("--max-decided-mae-ratio"));
+        else if (arg == "--preservation-share") opt.preservation_share = std::stod(next("--preservation-share"));
         else if (arg == "--max-record-repeat") opt.max_record_repeat = std::stod(next("--max-record-repeat"));
         else if (arg == "--seed") opt.seed = std::stoull(next("--seed"));
         else if (arg == "-h" || arg == "--help") { usage(); std::exit(0); }
@@ -144,7 +151,8 @@ Options parse_options(int argc, char** argv) {
     if (opt.steps_per_stage <= 0 || opt.batch_size < 4 || opt.eval_every <= 0 ||
         opt.eval_chunk <= 0 || opt.tensor_threads <= 0 || opt.learning_rate <= 0.0 ||
         opt.max_record_repeat < 1.0 || opt.max_preservation_p95 < 0.0 ||
-        opt.max_preservation_p95 > 1.0 || opt.max_decided_mae_ratio < 1.0) {
+        opt.max_preservation_p95 > 1.0 || opt.max_decided_mae_ratio < 1.0 ||
+        opt.preservation_share < 0.0 || opt.preservation_share >= 1.0) {
         throw std::runtime_error("training counts and rates must be positive");
     }
     if (opt.baseline_config.empty()) {
@@ -610,8 +618,12 @@ StageSchedule plan_stage(const Options& opt, int h, int min_horizon,
     schedule.older_by_shell.assign(shell_size.size(), 0);
     const double steps = static_cast<double>(schedule.steps);
 
-    int newest_target = opt.batch_size / 2;
-    int older_target = opt.batch_size / 4;
+    // Exact share splits 2:1 newest:older, matching the historical
+    // batch/2 + batch/4 when preservation_share is its 0.25 default.
+    const int exact_budget = static_cast<int>(
+        static_cast<double>(opt.batch_size) * (1.0 - opt.preservation_share));
+    int newest_target = exact_budget * 2 / 3;
+    int older_target = exact_budget - newest_target;
     const bool has_older = h > min_horizon;
     if (!has_older) {
         // Nothing to rehearse yet, so the older share folds into the newest
@@ -718,6 +730,8 @@ void validate_planned_training(const Json& manifest, const Options& opt,
         !same_double(planned.value("max_decided_mae_ratio",
                                    opt.max_decided_mae_ratio),
                      opt.max_decided_mae_ratio) ||
+        !same_double(planned.value("preservation_share", opt.preservation_share),
+                     opt.preservation_share) ||
         planned.at("seed").get<uint64_t>() != opt.seed) {
         throw std::runtime_error(
             "trainer arguments differ from the corpus experiment preflight spec");
@@ -922,6 +936,7 @@ int main(int argc, char** argv) {
                                      dataset.states.size() * sizeof(float)},
                                     {"max_preservation_p95", opt.max_preservation_p95},
                                     {"max_decided_mae_ratio", opt.max_decided_mae_ratio},
+                                    {"preservation_share", opt.preservation_share},
                                     {"max_record_repeat", opt.max_record_repeat},
                                     {"loss_function", "bce"},
                                     {"output_activation", "sigmoid"}};

@@ -54,6 +54,10 @@ struct Options {
     int max_horizon = -1;  // default: the pools' own frontier
     int preservation_per_game = -1;  // default: everything the pools hold
     double undecided_fraction = 0.85;
+    // Optional per-shell targets, indexed by horizon. The natural undecided
+    // fraction climbs steeply with depth (D_1 11%, D_6 55%), so one global
+    // target distorts the shallow shells far more than the deep ones.
+    std::map<int, double> undecided_fraction_by_horizon;
     // Data-scaling experiments: keep a deterministic fraction of the TRAIN
     // exact records and leave validation untouched, so best-achievable
     // validation KL can be compared across dataset sizes on one yardstick.
@@ -71,7 +75,8 @@ void usage() {
         << "Options:\n"
         << "  --min-horizon N            shallowest shell, default 1 (skips terminal D_0)\n"
         << "  --max-horizon K            default: the pools' solved frontier\n"
-        << "  --undecided-fraction X     per-shell undecided target, default 0.85 (0 disables)\n"
+        << "  --undecided-fraction X     undecided target, default 0.85 (0 disables); also\n"
+        << "                             accepts per-shell 'h=x,h=y' e.g. 1=0.3,2=0.42\n"
         << "  --keep-duplicates          keep repeated positions (strict corpus for child closure)\n"
         << "  --preservation-per-game N  subsample preservation, default: keep all\n"
         << "  --train-fraction X         keep this fraction of train exact records,\n"
@@ -91,7 +96,30 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--out") opt.out = next("--out");
         else if (arg == "--min-horizon") opt.min_horizon = std::stoi(next("--min-horizon"));
         else if (arg == "--max-horizon") opt.max_horizon = std::stoi(next("--max-horizon"));
-        else if (arg == "--undecided-fraction") opt.undecided_fraction = std::stod(next("--undecided-fraction"));
+        else if (arg == "--undecided-fraction") {
+            const std::string value = next("--undecided-fraction");
+            if (value.find(',') == std::string::npos) {
+                opt.undecided_fraction = std::stod(value);
+            } else {
+                // "h=x,h=y,..." — per-shell targets. Shells left out fall back
+                // to --undecided-fraction's scalar value.
+                size_t begin = 0;
+                while (begin <= value.size()) {
+                    const size_t comma = value.find(',', begin);
+                    const std::string item = value.substr(
+                        begin, comma == std::string::npos ? std::string::npos : comma - begin);
+                    const size_t eq = item.find('=');
+                    if (eq == std::string::npos) {
+                        throw std::runtime_error(
+                            "per-shell --undecided-fraction wants horizon=value pairs");
+                    }
+                    opt.undecided_fraction_by_horizon[std::stoi(item.substr(0, eq))] =
+                        std::stod(item.substr(eq + 1));
+                    if (comma == std::string::npos) break;
+                    begin = comma + 1;
+                }
+            }
+        }
         else if (arg == "--keep-duplicates") opt.deduplicate = false;
         else if (arg == "--preservation-per-game") opt.preservation_per_game = std::stoi(next("--preservation-per-game"));
         else if (arg == "--train-fraction") opt.train_fraction = std::stod(next("--train-fraction"));
@@ -571,11 +599,42 @@ int main(int argc, char** argv) {
             opt.deduplicate ? endgame::corpus_deduplicate(train_records, metadata) : 0;
         const size_t validation_duplicates =
             opt.deduplicate ? endgame::corpus_deduplicate(validation_records, metadata) : 0;
-        const std::vector<endgame::ShellBalance> train_balance =
-            endgame::corpus_balance_decidedness(train_records, opt.undecided_fraction);
+        // Per-shell targets are applied by splitting the shell out, balancing it
+        // with the library's tested stride, and re-sorting the union — rather
+        // than reimplementing the drop rule and risking divergence from it.
+        auto balance = [&](std::vector<CorpusRecord>& records) {
+            if (opt.undecided_fraction_by_horizon.empty()) {
+                return endgame::corpus_balance_decidedness(records,
+                                                           opt.undecided_fraction);
+            }
+            std::map<int, std::vector<CorpusRecord>> by_shell;
+            std::vector<CorpusRecord> rest;
+            for (CorpusRecord& record : records) {
+                if (record.target_kind == TargetKind::kExact) {
+                    by_shell[record.horizon].push_back(std::move(record));
+                } else {
+                    rest.push_back(std::move(record));
+                }
+            }
+            std::vector<endgame::ShellBalance> merged;
+            for (auto& [horizon, shell] : by_shell) {
+                const auto found = opt.undecided_fraction_by_horizon.find(horizon);
+                const double target = found == opt.undecided_fraction_by_horizon.end()
+                                          ? opt.undecided_fraction
+                                          : found->second;
+                for (const endgame::ShellBalance& b :
+                     endgame::corpus_balance_decidedness(shell, target)) {
+                    merged.push_back(b);
+                }
+                for (CorpusRecord& record : shell) rest.push_back(std::move(record));
+            }
+            records = std::move(rest);
+            sort_records(records);
+            return merged;
+        };
+        const std::vector<endgame::ShellBalance> train_balance = balance(train_records);
         const std::vector<endgame::ShellBalance> validation_balance =
-            endgame::corpus_balance_decidedness(validation_records,
-                                                opt.undecided_fraction);
+            balance(validation_records);
         if (train_records.empty() || validation_records.empty()) {
             throw std::runtime_error(
                 "decidedness balancing emptied a split; merge more pool batches or "
@@ -694,6 +753,7 @@ int main(int argc, char** argv) {
             {"validation_exact_targets", exact_target_summary(validation_records)},
             {"min_exact_horizon", opt.min_horizon},
             {"undecided_fraction_target", opt.undecided_fraction},
+            {"undecided_fraction_by_horizon", opt.undecided_fraction_by_horizon},
             {"deduplicated", opt.deduplicate},
             {"train_duplicates_removed", train_duplicates},
             {"validation_duplicates_removed", validation_duplicates},

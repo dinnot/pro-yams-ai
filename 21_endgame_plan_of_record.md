@@ -145,10 +145,59 @@ train KL ≪ valid KL and genuinely generalize too narrowly. `D_4`–`D_6` (1.1�
 A `K=3` pool feeds exactly `D_1`/`D_2` — their records come from the depth-2 and depth-3
 roots — and merges into the existing pool. The cost is self-play, not solving.
 
-**4.5 Decided ratio.** The first run regressed decided-position MAE 2.2× while improving
-undecided. Sweep 0.85 / 0.70 / 0.50 from one pool (10ms each) and read the new decided
-gate. Note `D_6` and `D_7` cannot reach 50% — they hold fewer decided records than
-undecided ones, structurally.
+**4.5 Decided ratio — ANSWERED 2026-08-07: keep everything. Balancing was a mistake.**
+
+Nine arms over `D_1..D_6`, one pool, identical settings. Population-weighted MAE — each
+shell's decided and undecided error weighted by that shell's *natural* mix, which is the
+error a player actually meets:
+
+```text
+       arm      D_1      D_2      D_3      D_4      D_5      D_6     mean
+      0.85  0.01204  0.01508  0.01866  0.02025  0.02286  0.02261  0.01858
+      0.50  0.00874  0.01427  0.01766  0.01987  0.02194  0.02209  0.01743
+      0.25  0.00772  0.01354  0.01745  0.01972  0.02227  0.02206  0.01713
+      0.00  0.00711  0.01363  0.01724  0.01969  0.02218  0.02194  0.01696
+   nat+.10  0.00769  0.01386  0.01757  0.01983  0.02243  0.02220  0.01726
+   nat+.20  0.00818  0.01407  0.01747  0.02006  0.02241  0.02218  0.01740
+```
+
+`--undecided-fraction 0` — trimming disabled, natural mix retained — is best: **8.7% better
+than the 0.85 every run before this used, and 41% better at `D_1`.** Note the flag is a
+sentinel, not a target: 0 means "do not balance", not "no undecided records".
+
+**There is no trade-off.** Undecided MAE is flat across all nine arms (0.0437–0.0450, a 3%
+spread) while decided MAE varies 2× (0.00238–0.00473). Doc 18 §3.4 justified trimming on
+"84% of a naive corpus is dead weight, decided records carry no signal". The first clause is
+true; the second is false. They carry no *undecided* signal, but they are what holds the
+decided half in place, and discarding them caused the regression §11.3 spent a day chasing.
+
+**Shell-adaptive targets do not help.** `nat+.10` / `nat+.20` — a constant over-weighting of
+undecided on top of each shell's own mix — land between the 0.25 and 0.50 flat arms and beat
+neither. There is no interior optimum: the weighted metric is dominated by decided accuracy,
+which monotonically wants more decided records. The mechanism is kept because it is the
+right knob *if* undecided error is later shown to matter disproportionately for decisions,
+which weighted MAE cannot see.
+
+**Diminishing below 0.25.** 0.85→0.25 is 7.8% of the 8.7%; 0.25→0.00 adds 1% for 2.4× the
+records. Use 0 when tensor RAM is free, 0.25 when it is not.
+
+**And this lever fades with depth**, which matters for §3. The gain tracks the natural
+decided fraction, which falls ~9 points per shell:
+
+```text
+shell   natural decided   weighted-MAE gain 0.85 -> 0.00
+  D_1            88.9%                           -41.0%
+  D_3            68.2%                            -7.6%
+  D_6            45.4%                            -3.0%
+```
+
+Extrapolated, decidedness reaches ~0 near `k≈12`. So this repairs the shallow shells and
+will not help at `D_8` or beyond. It is a real fix, not a lead on the plateau.
+
+**Untested boundary:** the trend is monotone right up to `0.00`, which is the furthest point
+reachable — `corpus_balance_decidedness` only ever trims decided records. Whether natural is
+an optimum or merely the edge of the knob is unknown, and would need undecided-trimming to
+find out.
 
 **4.6 A deeper exact frontier, and whether the GPU can pay for it.** Raising `K` removes
 backup steps entirely rather than compounding error through them, so it is strictly better
