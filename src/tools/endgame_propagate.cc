@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <atomic>
 #include <deque>
 #include <filesystem>
 #include <iomanip>
@@ -83,6 +84,12 @@ struct Options {
     // they were trained on.
     int retention_window = 6;
     int retention_per_shell = 50000;
+    // Past this shell, trade the mid-shell teacher refresh for coverage: one
+    // round over N x the positions costs the same backup as N rounds over one
+    // set, but repeats each position N times less. Worth it once the position
+    // space explodes -- at h=50 a flat 120k cap samples 3.4% of what is
+    // available and repeats each ~107 times.
+    int deep_from = 0;
     int tensor_threads = std::max(1u, std::thread::hardware_concurrency());
     int backup_chunk = 512;
     double learning_rate = 1e-4;
@@ -113,6 +120,8 @@ void usage() {
         << "  --retention-positions N  cap on exact retention records, default 400000\n"
         << "  --retention-window N     shells of rolling backed-up retention, default 6\n"
         << "  --retention-per-shell N  positions retained per marched shell, default 50000\n"
+        << "  --deep-from K            from shell K, use 1 round over rounds x positions\n"
+        << "                           instead of rounds over positions; 0 = off\n"
         << "  --backup-chunk N         positions per backup forward batch, default 512\n"
         << "  --tensor-threads N       materialisation workers\n"
         << "  --seed N                 default 1701\n";
@@ -142,6 +151,7 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--retention-positions") opt.retention_positions = std::stoi(next("--retention-positions"));
         else if (arg == "--retention-window") opt.retention_window = std::stoi(next("--retention-window"));
         else if (arg == "--retention-per-shell") opt.retention_per_shell = std::stoi(next("--retention-per-shell"));
+        else if (arg == "--deep-from") opt.deep_from = std::stoi(next("--deep-from"));
         else if (arg == "--backup-chunk") opt.backup_chunk = std::stoi(next("--backup-chunk"));
         else if (arg == "--tensor-threads") opt.tensor_threads = std::stoi(next("--tensor-threads"));
         else if (arg == "--seed") opt.seed = std::stoull(next("--seed"));
@@ -234,42 +244,72 @@ struct BackupStats {
 BackupStats backup_pass(const std::vector<Position>& positions, ProYamsNet& teacher,
                         ProYamsNet& student, torch::Device device,
                         const PrecomputedTables& tables, int input_width, int chunk,
-                        std::vector<double>& targets) {
+                        int threads, std::vector<double>& targets) {
     targets.assign(positions.size(), 0.0);
     BackupStats stats;
     double move_sum = 0.0, target_sum = 0.0, exact_backup = 0.0, exact_direct = 0.0;
     std::vector<float> pooled;
     std::vector<float> self_rows;
-    SolverBuffers buffers{};
     torch::NoGradGuard no_grad;
+
+    // Tensor generation dominates this pass -- each position contributes one row
+    // plus one per child, and children run from ~20 at D_7 to ~390 at D_150. Run
+    // it across threads with per-worker solver buffers; serial, it pinned the
+    // whole march to a single core with the GPU half idle.
+    auto parallel_for = [&](size_t total, const auto& body) {
+        const int workers = std::max(1, std::min(threads, static_cast<int>(total)));
+        std::atomic<size_t> next{0};
+        std::vector<std::thread> pool;
+        for (int t = 0; t < workers; ++t) {
+            pool.emplace_back([&]() {
+                SolverBuffers local{};
+                while (true) {
+                    const size_t i = next.fetch_add(1);
+                    if (i >= total) break;
+                    body(i, local);
+                }
+            });
+        }
+        for (std::thread& t : pool) t.join();
+    };
 
     for (size_t begin = 0; begin < positions.size(); begin += chunk) {
         const size_t end = std::min(positions.size(), begin + static_cast<size_t>(chunk));
-        std::vector<int> offset(end - begin), count(end - begin);
-        int rows = 0;
-        self_rows.resize((end - begin) * static_cast<size_t>(Yams1v1::kTensorSize));
-        for (size_t i = begin; i < end; ++i) {
+        const size_t span = end - begin;
+        std::vector<int> offset(span), count(span);
+
+        // Counts first, so every worker knows where to write in pass two.
+        parallel_for(span, [&](size_t j, SolverBuffers& local) {
             GameContext ctx;
-            rebuild_context_from_board<Yams1v1>(positions[i].board, ctx);
-            encode(positions[i].board, positions[i].perspective_player, tables,
-                   Yams1v1::kTensorSize,
-                   self_rows.data() + (i - begin) * Yams1v1::kTensorSize);
+            rebuild_context_from_board<Yams1v1>(positions[begin + j].board, ctx);
             GameState live{};
-            live.board = positions[i].board;
+            live.board = positions[begin + j].board;
             live.rolls_left = 2;
-            solver_get_requests<Yams1v1>(live, ctx, tables, buffers);
-            pooled.resize(static_cast<size_t>(rows + kMaxAfterstateRequests) *
-                          Yams1v1::kTensorSize);
-            offset[i - begin] = rows;
-            count[i - begin] = buffers.request_count;
-            for (int c = 0; c < buffers.request_count; ++c) {
+            solver_get_requests<Yams1v1>(live, ctx, tables, local);
+            count[j] = local.request_count;
+        });
+        int rows = 0;
+        for (size_t j = 0; j < span; ++j) { offset[j] = rows; rows += count[j]; }
+
+        pooled.resize(static_cast<size_t>(rows) * Yams1v1::kTensorSize);
+        self_rows.resize(span * static_cast<size_t>(Yams1v1::kTensorSize));
+        parallel_for(span, [&](size_t j, SolverBuffers& local) {
+            const Position& p = positions[begin + j];
+            GameContext ctx;
+            rebuild_context_from_board<Yams1v1>(p.board, ctx);
+            encode(p.board, p.perspective_player, tables, Yams1v1::kTensorSize,
+                   self_rows.data() + j * Yams1v1::kTensorSize);
+            GameState live{};
+            live.board = p.board;
+            live.rolls_left = 2;
+            solver_get_requests<Yams1v1>(live, ctx, tables, local);
+            for (int c = 0; c < local.request_count; ++c) {
                 const auto child = exact_make_canonical_afterstate<Yams1v1>(
-                    positions[i].board, ctx, buffers.requests[c]);
+                    p.board, ctx, local.requests[c]);
                 encode(child.board, child.perspective_player, tables, Yams1v1::kTensorSize,
-                       pooled.data() + static_cast<size_t>(rows) * Yams1v1::kTensorSize);
-                ++rows;
+                       pooled.data() + static_cast<size_t>(offset[j] + c) * Yams1v1::kTensorSize);
             }
-        }
+        });
 
         auto to_input = [&](std::vector<float>& buf, int n) {
             auto t = torch::from_blob(buf.data(), {n, Yams1v1::kTensorSize}, torch::kFloat32);
@@ -278,31 +318,34 @@ BackupStats backup_pass(const std::vector<Position>& positions, ProYamsNet& teac
         };
         auto child_out =
             teacher.forward(to_input(pooled, rows)).to(torch::kCPU).contiguous().view({-1});
-        auto self_out = student.forward(to_input(self_rows, static_cast<int>(end - begin)))
+        auto self_out = student.forward(to_input(self_rows, static_cast<int>(span)))
                             .to(torch::kCPU).contiguous().view({-1});
         const float* cptr = child_out.data_ptr<float>();
         const float* sptr = self_out.data_ptr<float>();
 
-        for (size_t i = begin; i < end; ++i) {
+        std::vector<double> backed(span);
+        parallel_for(span, [&](size_t j, SolverBuffers& local) {
+            const Position& p = positions[begin + j];
             GameContext ctx;
-            rebuild_context_from_board<Yams1v1>(positions[i].board, ctx);
+            rebuild_context_from_board<Yams1v1>(p.board, ctx);
             GameState live{};
-            live.board = positions[i].board;
+            live.board = p.board;
             live.rolls_left = 2;
-            solver_get_requests<Yams1v1>(live, ctx, tables, buffers);
-            for (int c = 0; c < count[i - begin]; ++c) {
-                buffers.evs[c] = cptr[offset[i - begin] + c];
+            solver_get_requests<Yams1v1>(live, ctx, tables, local);
+            for (int c = 0; c < local.request_count; ++c) {
+                local.evs[c] = cptr[offset[j] + c];
             }
-            const double pre_roll = solver_compute_pre_roll_ev<Yams1v1>(
-                positions[i].board, ctx, tables, buffers);
-            const double backed = std::clamp(1.0 - pre_roll, 0.0, 1.0);
-            const double direct = sptr[i - begin];
-            targets[i] = backed;
-            move_sum += std::abs(backed - direct);
-            target_sum += backed;
-            if (positions[i].has_exact) {
-                exact_backup += std::abs(backed - positions[i].exact);
-                exact_direct += std::abs(direct - positions[i].exact);
+            backed[j] = std::clamp(
+                1.0 - solver_compute_pre_roll_ev<Yams1v1>(p.board, ctx, tables, local), 0.0, 1.0);
+        });
+        for (size_t j = 0; j < span; ++j) {
+            const double direct = sptr[j];
+            targets[begin + j] = backed[j];
+            move_sum += std::abs(backed[j] - direct);
+            target_sum += backed[j];
+            if (positions[begin + j].has_exact) {
+                exact_backup += std::abs(backed[j] - positions[begin + j].exact);
+                exact_direct += std::abs(direct - positions[begin + j].exact);
                 ++stats.exact_count;
             }
         }
@@ -430,8 +473,15 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("no positions available at shell " +
                                          std::to_string(shell));
             }
+            const bool deep = opt.deep_from > 0 && shell >= opt.deep_from;
+            const int shell_rounds = deep ? 1 : opt.rounds_per_shell;
+            const int shell_steps =
+                opt.steps_per_round * opt.rounds_per_shell / shell_rounds;
+            const int shell_cap =
+                deep ? opt.positions_per_shell * opt.rounds_per_shell
+                     : opt.positions_per_shell;
             std::shuffle(positions.begin(), positions.end(), rng);
-            cap_in_place(positions, static_cast<size_t>(opt.positions_per_shell));
+            cap_in_place(positions, static_cast<size_t>(shell_cap));
 
             // Retention: exact records from shells already fitted. Ground truth
             // on the region phase 1 bought, so it cannot drift toward a teacher.
@@ -463,7 +513,7 @@ int main(int argc, char** argv) {
             const int shell_count = opt.batch_size - retention_count;
             Json rounds = Json::array();
 
-            for (int round = 1; round <= opt.rounds_per_shell; ++round) {
+            for (int round = 1; round <= shell_rounds; ++round) {
                 // Freeze: the teacher is the student as of the start of this
                 // round, and does not move while its targets are being fitted.
                 student.wait_until_step_complete();
@@ -474,13 +524,13 @@ int main(int argc, char** argv) {
 
                 const BackupStats stats =
                     backup_pass(positions, teacher.model_mut(), student.model_mut(), device,
-                                tables, cfg.input_size, opt.backup_chunk, targets);
+                                tables, cfg.input_size, opt.backup_chunk, opt.tensor_threads, targets);
 
                 std::uniform_int_distribution<size_t> pick_shell(0, positions.size() - 1);
                 std::uniform_int_distribution<size_t> pick_ret(
                     0, retention.empty() ? 0 : retention.size() - 1);
                 double last_loss = 0.0;
-                for (int s = 1; s <= opt.steps_per_round; ++s) {
+                for (int s = 1; s <= shell_steps; ++s) {
                     for (int i = 0; i < shell_count; ++i) {
                         const size_t idx = pick_shell(rng);
                         std::memcpy(batch_states.data() + static_cast<size_t>(i) * cfg.input_size,
@@ -543,7 +593,7 @@ int main(int argc, char** argv) {
             student.wait_until_step_complete();
             const BackupStats final_stats =
                 backup_pass(positions, teacher.model_mut(), student.model_mut(), device,
-                            tables, cfg.input_size, opt.backup_chunk, targets);
+                            tables, cfg.input_size, opt.backup_chunk, opt.tensor_threads, targets);
             Json shell_json{
                 {"shell", shell},
                 {"positions", positions.size()},
@@ -552,6 +602,8 @@ int main(int argc, char** argv) {
                 {"batch_shell", shell_count},
                 {"batch_retention", retention_count},
                 {"rolling_retention_shells", marched.size()},
+                {"rounds", shell_rounds},
+                {"steps_per_round", shell_steps},
                 {"rounds", std::move(rounds)},
                 {"final_backup_move_from_student", final_stats.mean_move},
                 {"wall_seconds", std::chrono::duration<double>(
