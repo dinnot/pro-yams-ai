@@ -252,9 +252,32 @@ first run improved undecided while regressing decided 2.2×, and the pooled figu
 Counterfactual accuracy is separately load-bearing because expectimax queries ~18 rejected
 placements for every one taken.
 
-**Metric is KL (BCE minus the floor) or MAE, never raw BCE** — `E[H(y)] ≈ 0.207` is ~89% of
-the number. Per-shell floors: D_1 0.2047, D_2 0.1987, D_3 0.2035, D_4 0.2046, D_5 0.2102,
-D_6 0.2091, D_7 0.2102.
+**Metric is KL (BCE minus the floor) or MAE, never raw BCE** — the floor is a large fraction
+of the number.
+
+**The floor depends on the corpus composition, not just the shell.** It is the entropy of
+that validation set's targets, so trimming decided records changes it. Subtracting the wrong
+one produces negative KL, which is how this was noticed:
+
+```text
+shell   natural mix (default)   85%-undecided (pre-2026-08-07)
+  D_1                 0.0262                          0.2047
+  D_2                 0.0513                          0.1987
+  D_3                 0.0736                          0.2035
+  D_4                 0.0961                          0.2046
+  D_5                 0.1153                          0.2102
+  D_6                 0.1354                          0.2091
+  D_7                      —                          0.2102
+```
+
+Recompute the floor whenever the prep arguments change. MAE has no such hazard and is the
+safer default for cross-corpus comparison.
+
+**Corollary: "% of reducible error closed" is only meaningful with its corpus named.** The
+same production checkpoint closes 21.5% against the natural-mix validation set and ~34%
+against an 85%-undecided one — both correct. The natural-mix figure is the honest one for
+strength, since it weights positions as they actually occur; the balanced figure flatters
+by measuring mostly where the error is largest.
 
 **Rollout debiasing.** BCE is linear in the target, so `BCE(p, ŷ)` is already unbiased. The
 bias enters only through the entropy term: `E[KL_est] ≈ KL + 1/(2X)`, independent of `y`, so
