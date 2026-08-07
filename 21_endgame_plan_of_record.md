@@ -72,17 +72,49 @@ value per shell as the error grows.
 
 ## 4. Open questions, in the order they should be answered
 
-**4.1 Is anything converged?** No. Training KL was still falling monotonically at step
-4,000 in every shell (`D_6`: 0.01699 → 0.01460, still −0.0008 per 1,500 steps at the end),
-while validation had gone flat. Nothing plateaued; the run simply stopped mid-descent.
+**4.1 Capacity or optimisation? — ANSWERED 2026-08-07: neither. It is a generalization
+limit.** Single-shell runs, D_6 and D_7, 40,000 steps each, repeat cap lifted:
 
-Test: one shell, `--min-horizon 6 --max-horizon 6`, 40,000 steps.
+```text
+D_6  (663,151 records)          D_7  (41,720 records)
+ step  KL train  KL valid        step  KL train  KL valid
+ 1000   0.01103   0.02053        1000   0.01010   0.01621
+ 5000   0.00768   0.02051        5000   0.00716   0.01641
+20000   0.00444   0.02170       20000   0.00405   0.01725
+40000   0.00304   0.02253       40000   0.00283   0.01808
+```
 
-- training KL → ~0, validation stalls → **generalization/data limit**; more capacity hurts
-- training KL stalls well above 0 → **capacity**, since §4.2 has ruled out identifiability
+Training KL falls 3.6× and is still falling at 40,000. **Capacity is not the constraint** —
+the network fits its training data freely. But validation bottoms almost immediately
+(D_6 at step 3,000, D_7 at 2,000) and then rises monotonically, ending **~11% worse** than
+its own best. Textbook overfitting.
 
-Cheapest test on the list — a full 7-stage run is 136 seconds. Needs a purpose-built
-diagnostic corpus with its own spec; do not weaken the spec guard to run it.
+| | best valid KL | at step | final | baseline |
+|---|---|---|---|---|
+| D_6 | 0.02038 | 3,000 | 0.02253 | 0.02463 |
+| D_7 | 0.01619 | 2,000 | 0.01808 | 0.02024 |
+
+**Consequences.**
+
+- **A wider network is contraindicated.** More capacity overfits faster. §4.3 should not be
+  run on this evidence; the 512 net would make generalization worse, not better.
+- **More steps actively hurt.** 4,000 was already past the optimum. Early stopping is doing
+  real work, and the existing `best` checkpoint mechanism is what makes the pipeline safe.
+- **Overfit ratio is a function of step count, not a property of a shell.** Doc 21 §4.4
+  previously read D_4–D_6's 1.1–1.5× ratios as "not data-limited". Those were measured at
+  4,000 steps; at 40,000 the same D_6 reaches 7.4×. The ratio says when you stopped, not
+  whether more data would help.
+
+**The right test for "do we need more data" is data scaling**, not the train/valid ratio:
+train the same shell at 25%, 50% and 100% of its records for a fixed budget and compare
+*best* validation KL. If it keeps falling, more data helps; if it flattens, the ceiling is
+elsewhere. Three runs, a few minutes each. Do this before spending hours generating.
+
+**Open, and worth a look:** the cascade appears to generalize better than single-shell
+training. D_6 reached 0.0162 valid KL as stage 6 of the original 7-stage run, against
+0.0204 best here training it alone on a comparable number of records. Shells may be
+regularizing each other. Not a clean comparison — different corpus — but if it holds it
+argues for training the full curriculum rather than isolating shells.
 
 **4.2 Does the tensor determine `V*`? — yes, structurally. Not an open question.**
 
