@@ -10,19 +10,26 @@
 
 ## 1. One-paragraph status
 
-The doc-18 pilot is implemented, tested (16 ctest suites green) and measured. Decidedness
-pruning was added and made the exact solver ~10× faster, which moved the practical exact horizon
-from `K=3` to `K=7`. Measurement then showed most of a naive corpus is worthless, so the
-generator now drops the terminal shell, deduplicates, and balances each shell to 85% undecided.
-The 64,000-game `K=7` corpus is **complete and verified** (§2). Nothing has been trained yet.
-The immediate next steps are: restore the CPU clock, commit the branch, run
-`endgame_exact_train`, then tournament the result.
+**Updated 2026-08-07.** The doc-18 pilot has been built, trained and tournamented. It came back
+**49.27% against SP10-500k** — no collapse, no win (§11.3). The exact supervision worked: it
+closed 20–55% of the *reducible* endgame error. It also regressed decided-position accuracy 2.2×,
+which nothing was watching, and the two plausibly cancel. Two changes followed. Generation is now
+split into append-only raw **pools** and a seconds-long **prep** step, so the decided/undecided
+ratio and every other shaping argument is free to vary without re-solving (§12). And the trainer
+now measures and gates decided-position error alongside preservation (open item 7). The next
+experiment is a ratio sweep — 0.85 / 0.70 / 0.50 from one pool — with the tournament as the gate.
+
+Sections 2–10 describe the original 64k corpus and the state before that run; §11 and §12 are the
+current picture. Where they disagree, §11/§12 win.
 
 ---
 
-## 2. State of the corpus — DONE, nothing is running
+## 2. State of the original corpus — superseded, see §11/§12
 
-The 64,000-game `K=7` corpus completed at ~02:50 on 2026-08-07. **Nothing is running now.**
+The 64,000-game `K=7` corpus completed at ~02:50 on 2026-08-07 and was trained on (§11). It was
+written by the pre-pool one-shot path, so it is **already balanced to 85% undecided and cannot be
+re-shaped**: the 2.1M decided records it dropped are gone. Anything needing a different ratio
+needs a fresh pool (§12).
 
 ```text
 corpus    artifacts/endgame_pilot/sp10_500k_k7_64k/     (manifest.json present = complete)
@@ -70,9 +77,8 @@ D_4-D_6 reach the intended 50% newest share; no shell exceeds the 100-repeat bud
 
 ### Machine state — READ THIS FIRST
 
-**The CPU is capped at 3.0 GHz system-wide.** Applied during the run to quieten the fans. It does
-not survive a reboot, and it slows everything — restore before any throughput-bound work
-(tournaments especially):
+**The CPU clock cap does not survive a reboot, and it slows everything** — check it before any
+throughput-bound work (tournaments especially):
 
 ```bash
 ./scripts/cpu_power.sh status     # what is the cap right now?
