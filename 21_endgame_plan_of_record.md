@@ -147,24 +147,84 @@ generation is the entire cost — 300k games goes from ~3.5h to well under an ho
 
 ---
 
-## 5. Measurement discipline
+## 5. Measurement
 
-**Never read raw BCE.** Targets are win probabilities, so `BCE = H(y) + KL(y‖p)` and
-`E[H(y)] ≈ 0.207` — about 89% of every number. Use KL (BCE minus the floor) or MAE, both
-of which are zero at perfect play. Reading raw BCE is what produced a wrong "not
-data-limited" verdict on 2026-08-07.
+Two tiers. Everything below the tournament is an instrument for steering; the tournament is
+the only claim about strength.
 
-**Per-shell floors:** D_1 0.2047, D_2 0.1987, D_3 0.2035, D_4 0.2046, D_5 0.2102,
+### 5.1 Tier one — value error against a target
+
+| range | target | what it means |
+|---|---|---|
+| `k ≤ 8` | exact `V*` | **correctness** against perfect play |
+| `k > 8` | rollout `V^π`, X=2500 | **calibration** against the net's own play — not correctness |
+
+The `k > 8` distinction is load-bearing and easy to lose. A rollout plays the position out
+with the current policy and random dice, so it estimates `V^π`, and the network is *already
+trained* to predict `V^π` — that is what TD self-play does. Agreement there measures
+self-consistency. A net can be perfectly calibrated to its own play and far from perfect
+play. Worse, `V^π` drifts toward `V*` as the policy improves, so the yardstick moves.
+Label these numbers *calibration*, never *error*.
+
+**Split every number** by decided/undecided and by on-policy/counterfactual, per shell. The
+first run improved undecided while regressing decided 2.2×, and the pooled figure hid it.
+Counterfactual accuracy is separately load-bearing because expectimax queries ~18 rejected
+placements for every one taken.
+
+**Metric is KL (BCE minus the floor) or MAE, never raw BCE** — `E[H(y)] ≈ 0.207` is ~89% of
+the number. Per-shell floors: D_1 0.2047, D_2 0.1987, D_3 0.2035, D_4 0.2046, D_5 0.2102,
 D_6 0.2091, D_7 0.2102.
 
-**`endgame_decided_probe` comparisons are confounded.** It plays its own games with the
-checkpoint under test, so every checkpoint is scored on a different position set. Before it
-is used as a gate it needs a fixed position set (a `--positions-from` flag reading a corpus
-shard).
+**Rollout debiasing.** BCE is linear in the target, so `BCE(p, ŷ)` is already unbiased. The
+bias enters only through the entropy term: `E[KL_est] ≈ KL + 1/(2X)`, independent of `y`, so
+at X=2500 subtract a flat `0.0002` — about 1.25% of the ~0.016 being measured.
+`rollout_calibration` already implements this and the matching `p(1-p)/X` correction for MSE.
 
-**Tournament against the fine-tune's own base**, not against SP10-500k, or base strength
-confounds the endgame contribution. The tournament remains the only strength gate; held-out
-error is a health check. Four proxies have now moved while the tournament said nothing.
+**Rollout cost.** One rollout from horizon `k` plays `k` placements; a full game is ~5 ms at
+the observed ~200 games/s, so a 2,500-rollout set costs `2500/200 = 12.5 s` at `k=156` and
+~1 s at `k=12`. 500 positions at each of `k ∈ {12, 20, 30, 50}` is well under two hours.
+Cost bounds the *position count* at depth, not the rollout count.
+
+### 5.2 Tier two — tournament
+
+Strength, and the only metric that counts. Binomial error bars: ±1.4pp at 5,000 games,
+±0.57pp at 30,000. **Compare against the fine-tune's own base**, not SP10-500k, or base
+strength confounds the endgame contribution. Four proxies have now moved while the
+tournament said nothing.
+
+### 5.3 The frozen benchmark — to build
+
+Today every exact-labelled position lives inside a training corpus, so a measurement is
+either on the set used for checkpoint selection or, with `endgame_decided_probe`, on
+positions each model self-played — different per model, hence not comparable. Both problems
+go away with one versioned artifact.
+
+**Spec.** A directory, never trained on, holding per-shell position sets with:
+board, perspective, horizon, target, `target_kind` (exact | rollout), `origin_kind`
+(on-policy | counterfactual), and the decidedness verdict. One tool scores any checkpoint
+against it and emits the per-shell, per-split KL/MAE table.
+
+**Positions should come from several policies** — SP10, RunB, a heuristic — not one. A set
+drawn from a single policy's play evaluates every other model off its own distribution, and
+what we care about is accuracy across the region expectimax explores.
+
+**Buy exact truth at `k=8`.** Exact `V*` is computable past the training frontier; it is
+only expensive per root, and a benchmark needs thousands of positions rather than hundreds
+of thousands. At ~14× the depth-7 cost, ~2,000 depth-8 roots is roughly 30 core-hours —
+**~1.5h at 20 threads**. That gives ground truth exactly where the first backup step lands
+(§3), which is the make-or-break measurement of the whole propagation thesis. Rollouts
+there would only say the net agrees with itself. `k=9` is ~10h by the same scaling and is
+probably not worth it.
+
+**What already exists:** `rollout_calibration` does rollouts, both debiasing corrections,
+stratified turn buckets, and documents the `V^π` scope limit. **What is missing:** exact
+targets at `k ≤ 8`, per-position rather than per-bucket KL, the two splits, and the frozen
+position set. This is an extension of that tool plus the `k=8` exact set, not a new stack.
+
+**Rejected: decision agreement.** Comparing the model's argmax against the exact solver's
+only works where the argmax is computable, and that is exactly the region where the solver
+already plays near-optimally for free (§1). Its one defensible use — checking backup
+fidelity — is subsumed by comparing backed-up `k=8` values against the exact ones.
 
 ---
 
