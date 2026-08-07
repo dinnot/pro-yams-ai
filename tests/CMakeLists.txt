@@ -23,6 +23,7 @@ FetchContent_MakeAvailable(googlebenchmark)
 
 add_subdirectory(engine)
 add_subdirectory(solver)
+add_subdirectory(endgame)
 add_subdirectory(heuristic)
 add_subdirectory(model)
 add_subdirectory(self_play)

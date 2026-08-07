@@ -96,3 +96,34 @@ target_include_directories(feature_ablation PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_executable(rollout_calibration rollout_calibration.cc)
 target_link_libraries(rollout_calibration PRIVATE eval engine solver model ${TORCH_LIBRARIES})
 target_include_directories(rollout_calibration PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+# Exact-tail pilot tools are isolated executables. They do not add a mode to
+# the production/self-play binaries and cannot overwrite the baseline unless
+# explicitly pointed at a new output directory.
+add_executable(endgame_exact_bench endgame_exact_bench.cc)
+target_link_libraries(endgame_exact_bench PRIVATE
+    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    ${TORCH_LIBRARIES}
+)
+target_include_directories(endgame_exact_bench PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(endgame_exact_gen endgame_exact_gen.cc)
+target_link_libraries(endgame_exact_gen PRIVATE
+    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    ${TORCH_LIBRARIES}
+)
+target_include_directories(endgame_exact_gen PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(endgame_exact_train endgame_exact_train.cc)
+target_link_libraries(endgame_exact_train PRIVATE
+    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    ${TORCH_LIBRARIES}
+)
+target_include_directories(endgame_exact_train PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(endgame_decided_probe endgame_decided_probe.cc)
+target_link_libraries(endgame_decided_probe PRIVATE
+    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    ${TORCH_LIBRARIES}
+)
+target_include_directories(endgame_decided_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)

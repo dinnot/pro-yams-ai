@@ -1,0 +1,60 @@
+add_executable(endgame_tests
+    corpus_test.cc
+    decided_bound_test.cc
+    exact_solver_test.cc
+)
+# engine's tensor implementation uses solver DP helpers, while solver also
+# depends on engine. Rescan the two static archives for this tensor test.
+target_link_libraries(endgame_tests PRIVATE
+    endgame
+    "$<LINK_GROUP:RESCAN,solver,engine>"
+    gtest_main
+)
+add_test(NAME endgame_tests COMMAND endgame_tests)
+set_tests_properties(endgame_tests PROPERTIES
+    ENVIRONMENT "PRO_YAMS_NO_DP=1;OMP_WAIT_POLICY=passive;OMP_NUM_THREADS=1"
+)
+
+# PRO_YAMS_NO_DP=1 above keeps the suite fast and self-contained, but it also
+# zeroes every DP-derived tensor feature — which would make the stored-vs-request
+# tensor equivalence check pass vacuously over exactly the features most likely
+# to disagree. Re-run that one test with the DP tables live. Gated on the cache
+# existing, since computing it from scratch takes far longer than a unit test
+# should, and mmap-loading the cache costs ~0.4s.
+set(ENDGAME_DP_CACHE ${CMAKE_SOURCE_DIR}/cache/dp_tables/dp_v1.bin)
+if(EXISTS "${ENDGAME_DP_CACHE}")
+    add_test(NAME endgame_tensor_equivalence_with_dp
+             COMMAND endgame_tests
+                     --gtest_filter=*CanonicalStoredTensorMatchesRequestTensor*)
+    set_tests_properties(endgame_tensor_equivalence_with_dp PROPERTIES
+        ENVIRONMENT "PRO_YAMS_NO_DP=;DP_TABLES_CACHE=${ENDGAME_DP_CACHE};OMP_WAIT_POLICY=passive;OMP_NUM_THREADS=1"
+    )
+endif()
+
+# Small end-to-end fixture for the standalone pilot binaries. The real SP10
+# checkpoint is intentionally not tracked, so clean clones retain the
+# self-contained unit suite and register this local integration check only when
+# both provenance files are present.
+set(ENDGAME_FIXTURE_CHECKPOINT
+    ${CMAKE_SOURCE_DIR}/checkpoints/mlp-256/selfplay10/checkpoint_step_500000)
+set(ENDGAME_FIXTURE_CONFIG
+    ${CMAKE_SOURCE_DIR}/checkpoints/mlp-256/selfplay10/config.yaml)
+if(EXISTS "${ENDGAME_FIXTURE_CHECKPOINT}.model" AND
+   EXISTS "${ENDGAME_FIXTURE_CONFIG}")
+    add_test(
+        NAME endgame_generator_integration
+        COMMAND ${CMAKE_COMMAND}
+            -DBENCH=$<TARGET_FILE:endgame_exact_bench>
+            -DGEN=$<TARGET_FILE:endgame_exact_gen>
+            -DTRAIN=$<TARGET_FILE:endgame_exact_train>
+            -DCHECKPOINT=${ENDGAME_FIXTURE_CHECKPOINT}
+            -DCONFIG=${ENDGAME_FIXTURE_CONFIG}
+            -DWORK=${CMAKE_CURRENT_BINARY_DIR}/generator_integration_artifacts
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/generator_integration_test.cmake
+    )
+    set_tests_properties(endgame_generator_integration PROPERTIES
+        RUN_SERIAL TRUE
+        LABELS "integration"
+        ENVIRONMENT "PRO_YAMS_NO_DP=;OMP_WAIT_POLICY=passive;OMP_NUM_THREADS=1"
+    )
+endif()
