@@ -80,7 +80,8 @@ public:
     /// On return, training_step / temperature / epsilon hold the saved values.
     /// Supports both the current (hidden_blocks) and legacy (hidden_N) formats.
     void load_checkpoint(const std::string& path, int& training_step,
-                          double& temperature, double& epsilon);
+                          double& temperature, double& epsilon,
+                          bool strict_optimizer = false);
 
     /// Load only the model weights from a checkpoint (no optimizer state).
     /// Useful for inference-only contexts where the optimizer is not needed and
@@ -92,6 +93,11 @@ public:
     /// hidden_layers=3, architecture="mlp").  Safe to call before constructing
     /// a ModelTrainer so the trainer is built with the right shape.
     static ModelConfig config_from_checkpoint(const std::string& path);
+
+    /// Whether a checkpoint explicitly records its output activation. Older
+    /// archives do not, so callers that possess the source config can resolve
+    /// the historical fallback without guessing.
+    static bool checkpoint_has_output_activation(const std::string& path);
 
     /// Total number of train_step() calls made so far.
     int training_step_count() const { return training_step_; }

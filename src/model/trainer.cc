@@ -75,10 +75,10 @@ double ModelTrainer::train_step(const float* states, const double* targets,
     if (batch_size > pinned_capacity_) {
         pinned_state_buffer_ = torch::empty(
             {batch_size, config_.input_size},
-            torch::TensorOptions().dtype(torch::kFloat32).pinned_memory(true));
+            torch::TensorOptions().dtype(torch::kFloat32).pinned_memory(device_.is_cuda()));
         pinned_target_buffer_ = torch::empty(
             {batch_size, 1},
-            torch::TensorOptions().dtype(torch::kFloat32).pinned_memory(true));
+            torch::TensorOptions().dtype(torch::kFloat32).pinned_memory(device_.is_cuda()));
         pinned_capacity_ = batch_size;
     }
     auto state_view  = pinned_state_buffer_.narrow(0, 0, batch_size);
@@ -308,7 +308,8 @@ static void load_model_weights_from_archive(torch::serialize::InputArchive& arch
 void ModelTrainer::load_checkpoint(const std::string& path,
                                     int& training_step,
                                     double& temperature,
-                                    double& epsilon) {
+                                    double& epsilon,
+                                    bool strict_optimizer) {
     // Discard any pending step (its loss is meaningless once we overwrite
     // the weights anyway, and we don't want a future train_step to try to
     // .item() on a tensor whose stream has been blown away).
@@ -378,6 +379,11 @@ void ModelTrainer::load_checkpoint(const std::string& path,
                 optimizer_->param_groups().front().options()).lr();
         }
     } catch (const std::exception& e) {
+        if (strict_optimizer) {
+            throw std::runtime_error(
+                "could not restore required optimizer state from '" + path +
+                ".optimizer': " + e.what());
+        }
         std::cerr << "Warning: could not load optimizer state (" << e.what()
                   << ") — optimizer will start fresh.\n";
     }
@@ -521,8 +527,12 @@ ModelConfig ModelTrainer::config_from_checkpoint(const std::string& path) {
         cfg.architecture = "mlp";
     }
 
-    // Old checkpoints pre-date saving output_activation — assume tanh (the
-    // historical default).  Newer checkpoints save it explicitly.
+    // Old checkpoints pre-date saving output_activation and include both tanh
+    // and sigmoid runs. Preserve the repository's legacy sigmoid fallback for
+    // existing consumers. Provenance-sensitive tools should first call
+    // checkpoint_has_output_activation() and resolve a missing tag from the
+    // checkpoint's source config instead of relying on this compatibility
+    // default.
     try {
         torch::Tensor t;
         archive.read("output_activation", t);
@@ -533,6 +543,18 @@ ModelConfig ModelTrainer::config_from_checkpoint(const std::string& path) {
     }
 
     return cfg;
+}
+
+bool ModelTrainer::checkpoint_has_output_activation(const std::string& path) {
+    torch::serialize::InputArchive archive;
+    archive.load_from(path + ".model", torch::kCPU);
+    try {
+        torch::Tensor value;
+        archive.read("output_activation", value);
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 // ---------------------------------------------------------------------------

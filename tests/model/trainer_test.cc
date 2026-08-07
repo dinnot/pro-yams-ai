@@ -290,6 +290,37 @@ TEST(TrainerTest, Checkpoint_RoundTrip) {
     fs::remove_all(tmpdir);
 }
 
+TEST(TrainerTest, Checkpoint_StrictOptimizerRestoreRejectsMissingState) {
+    namespace fs = std::filesystem;
+    const fs::path tmpdir = fs::temp_directory_path() /
+                            "pro_yams_strict_optimizer_test";
+    fs::create_directories(tmpdir);
+    const std::string stem = (tmpdir / "checkpoint").string();
+
+    ModelConfig cfg;
+    cfg.hidden_layers = 1;
+    cfg.hidden_width = 32;
+    cfg.output_activation = "sigmoid";
+    cfg.loss_function = "bce";
+    ModelTrainer source(cfg, cpu_device());
+    source.save_checkpoint(stem, 3, 0.0, 0.0);
+    EXPECT_TRUE(ModelTrainer::checkpoint_has_output_activation(stem));
+    fs::remove(stem + ".optimizer");
+
+    int step = 0;
+    double temperature = 0.0;
+    double epsilon = 0.0;
+    ModelTrainer permissive(cfg, cpu_device());
+    EXPECT_NO_THROW(permissive.load_checkpoint(
+        stem, step, temperature, epsilon));
+    ModelTrainer strict(cfg, cpu_device());
+    EXPECT_THROW(strict.load_checkpoint(stem, step, temperature, epsilon,
+                                        /*strict_optimizer=*/true),
+                 std::runtime_error);
+
+    fs::remove_all(tmpdir);
+}
+
 // ---------------------------------------------------------------------------
 // Checkpoint: training continues smoothly after load (loss doesn't spike)
 // ---------------------------------------------------------------------------
