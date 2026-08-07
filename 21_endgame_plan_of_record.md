@@ -110,6 +110,26 @@ undecided. Sweep 0.85 / 0.70 / 0.50 from one pool (10ms each) and read the new d
 gate. Note `D_6` and `D_7` cannot reach 50% — they hold fewer decided records than
 undecided ones, structurally.
 
+**4.6 A deeper exact frontier, and whether the GPU can pay for it.** Raising `K` removes
+backup steps entirely rather than compounding error through them, so it is strictly better
+than propagating further — if it is affordable. It is not today: each depth costs ~13.6×,
+putting `K=8` at roughly 65 hours wall.
+
+The GPU is idle for the whole solve phase, and the per-node dice DP (252 states × 462 held
+configs, identical shape at every node) is genuinely batched-matvec work. Two obstacles:
+
+- **fp64.** The solver is `double` throughout and consumer NVIDIA cards run fp64 at 1/64
+  rate — an RTX 5080 is roughly at parity with a Zen 5 CPU there. A port only pays in fp32,
+  which is fine for training labels (consumed at ~1e-3) but breaks the solver tests' 1e-12
+  tolerances and weakens the exactness claim the file exists to guarantee.
+- **Shape.** `value_afterstate_impl` is depth-first with per-node pruning. GPU use needs
+  level-synchronous frontier expansion — a rewrite of the one file whose correctness the
+  programme rests on.
+
+Cheaper first: 24 solver threads rather than 20 (~20%), and AVX-512 on the V0/V1/V2 layers
+(plausibly 2–4×, no precision change). Revisit the GPU only if §4.1–4.3 conclude that
+frontier depth is the limiting factor.
+
 ---
 
 ## 5. Measurement discipline
