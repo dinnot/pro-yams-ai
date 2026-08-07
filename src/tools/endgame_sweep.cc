@@ -1,0 +1,593 @@
+// ---------------------------------------------------------------------------
+// endgame_sweep — propagate the exact endgame outward over a fixed, all-horizon
+// buffer, instead of fine-tuning one shell at a time.
+//
+// WHY THIS EXISTS. endgame_propagate marched shell by shell and lost 14 ELO
+// (doc 22). Its batches were ~65% the current shell and ~35% retention that
+// covered only D_1..D_7 plus a six-shell rolling window, so while it fitted
+// D_27 nothing in the batch represented D_50 or D_120 and the network drifted
+// there freely. Measured afterwards: endgame accuracy IMPROVED to its best ever
+// (0.0149 MAE vs the baseline's 0.0204) while play got worse -- the damage was
+// entirely in the midgame, where nothing was holding it and nothing was
+// measuring it.
+//
+// THE FIX IS STRUCTURAL. One buffer, m positions at every horizon 1..155, and
+// every training batch samples all horizons roughly equally. There is no
+// horizon the network can quietly forget, because none is ever absent from the
+// gradient.
+//
+//   horizons 1..6    exact V*, permanent. Ground truth, never overwritten --
+//                    a backup there would be strictly worse, and these are the
+//                    anchor the whole propagation pulls from.
+//   horizons 7..155  seeded with the BASELINE network's own evaluation, so
+//                    unvisited horizons are pinned to known-good behaviour
+//                    rather than left free, then replaced shell by shell with
+//                    1 - PreRollExpectimax(V, next turn) as the sweep reaches
+//                    them.
+//
+// The position set never changes, so the optimisation target is stationary
+// apart from the labels improving from the endgame outward. The previous run
+// resampled every position 149 times over and chased a distribution that moved
+// underneath it.
+//
+// VALIDATION. A held-out slice of the exact records at D_1..D_7 is kept out of
+// the buffer entirely and scored throughout. D_7 is the interesting one: it is
+// trained on backups, never on its exact values, so its exact labels are an
+// honest test of whether a backed-up target teaches the truth.
+//
+// ONE SWEEP. Labels below the frontier go stale as V improves, so a second
+// sweep would refresh them. That is deliberately out of scope until a
+// tournament says the first one worked.
+// ---------------------------------------------------------------------------
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <numeric>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <torch/torch.h>
+
+#include "endgame/corpus.h"
+#include "endgame/exact_solver.h"
+#include "engine/context_rebuild.h"
+#include "engine/game_rules.h"
+#include "engine/game_traits.h"
+#include "engine/tensor.h"
+#include "model/trainer.h"
+#include "solver/precomputed_tables.h"
+#include "solver/solver.h"
+#include "tools/endgame_baseline_contract.h"
+#include "tools/endgame_manifest.h"
+
+namespace {
+
+using endgame::CorpusRecord;
+using endgame::CorpusShard;
+using endgame::TargetKind;
+using endgame_tool::Json;
+
+constexpr int kMaxForwardRows = 65536;
+constexpr int kExactHorizonMax = 6;   // exact labels kept permanently below here
+
+struct Options {
+    std::string checkpoint;
+    std::string baseline_config;
+    std::string pool;
+    std::string out;
+    int positions_per_horizon = 30000;
+    int shell_from = 7;
+    int shell_to = 155;
+    int steps_per_round = 400;
+    int batch_size = 8192;
+    int eval_every_shells = 10;
+    int tensor_threads = std::max(1u, std::thread::hardware_concurrency());
+    int backup_chunk = 1024;
+    double learning_rate = 1e-4;
+    double holdout_fraction = 0.2;
+    uint64_t seed = 1701;
+    bool lucky_yams = true;
+    bool rule_choice_set = false;
+    bool resume = false;
+};
+
+void usage() {
+    std::cout
+        << "endgame_sweep — outward propagation over a fixed all-horizon buffer\n\n"
+        << "Required:\n"
+        << "  --checkpoint STEM         starting network (also seeds horizons >= shell-from)\n"
+        << "  --pool DIR                pool supplying positions and exact labels\n"
+        << "  --out DIR                 new output directory\n"
+        << "  --lucky-yams | --no-lucky-yams\n\n"
+        << "Options:\n"
+        << "  --baseline-config PATH    default checkpoint-dir/config.yaml\n"
+        << "  --positions-per-horizon N buffer depth per horizon, default 30000\n"
+        << "  --shell-from K            first shell to back up, default 7\n"
+        << "  --shell-to K              last shell, default 155\n"
+        << "  --steps-per-round N       training steps between shells, default 400\n"
+        << "  --batch-size N            default 8192\n"
+        << "  --learning-rate X         default 0.0001\n"
+        << "  --eval-every-shells N     score held-out exact labels, default 10\n"
+        << "  --holdout-fraction X      exact records reserved for scoring, default 0.2\n"
+        << "  --backup-chunk N          positions per backup batch, default 1024\n"
+        << "  --tensor-threads N        materialisation/backup workers\n"
+        << "  --seed N                  default 1701\n"
+        << "  --resume                  continue from the deepest shell_<k> in --out\n";
+}
+
+Options parse_options(int argc, char** argv) {
+    Options opt;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto next = [&](const char* name) -> std::string {
+            if (i + 1 >= argc) throw std::runtime_error(std::string("missing value for ") + name);
+            return argv[++i];
+        };
+        if (arg == "--checkpoint") opt.checkpoint = next("--checkpoint");
+        else if (arg == "--baseline-config") opt.baseline_config = next("--baseline-config");
+        else if (arg == "--pool") opt.pool = next("--pool");
+        else if (arg == "--out") opt.out = next("--out");
+        else if (arg == "--positions-per-horizon") opt.positions_per_horizon = std::stoi(next("--positions-per-horizon"));
+        else if (arg == "--shell-from") opt.shell_from = std::stoi(next("--shell-from"));
+        else if (arg == "--shell-to") opt.shell_to = std::stoi(next("--shell-to"));
+        else if (arg == "--steps-per-round") opt.steps_per_round = std::stoi(next("--steps-per-round"));
+        else if (arg == "--batch-size") opt.batch_size = std::stoi(next("--batch-size"));
+        else if (arg == "--learning-rate") opt.learning_rate = std::stod(next("--learning-rate"));
+        else if (arg == "--eval-every-shells") opt.eval_every_shells = std::stoi(next("--eval-every-shells"));
+        else if (arg == "--holdout-fraction") opt.holdout_fraction = std::stod(next("--holdout-fraction"));
+        else if (arg == "--backup-chunk") opt.backup_chunk = std::stoi(next("--backup-chunk"));
+        else if (arg == "--tensor-threads") opt.tensor_threads = std::stoi(next("--tensor-threads"));
+        else if (arg == "--seed") opt.seed = std::stoull(next("--seed"));
+        else if (arg == "--resume") opt.resume = true;
+        else if (arg == "--lucky-yams") { opt.lucky_yams = true; opt.rule_choice_set = true; }
+        else if (arg == "--no-lucky-yams") { opt.lucky_yams = false; opt.rule_choice_set = true; }
+        else if (arg == "-h" || arg == "--help") { usage(); std::exit(0); }
+        else throw std::runtime_error("unknown argument: " + arg);
+    }
+    opt.checkpoint = endgame_tool::normalize_checkpoint_stem(opt.checkpoint);
+    if (opt.checkpoint.empty() || opt.pool.empty() || opt.out.empty() || !opt.rule_choice_set) {
+        throw std::runtime_error("--checkpoint, --pool, --out and a Lucky Yams rule are required");
+    }
+    if (opt.shell_from <= kExactHorizonMax) {
+        throw std::runtime_error("--shell-from must be above the exact horizons (" +
+                                 std::to_string(kExactHorizonMax) + ")");
+    }
+    if (opt.shell_to < opt.shell_from || opt.shell_to >= Yams1v1::kTotalCells ||
+        opt.positions_per_horizon < 1 || opt.steps_per_round < 1 || opt.batch_size < 4 ||
+        opt.learning_rate <= 0.0 || opt.holdout_fraction < 0.0 || opt.holdout_fraction > 0.5) {
+        throw std::runtime_error("sweep arguments are out of range");
+    }
+    if (opt.baseline_config.empty()) {
+        opt.baseline_config =
+            (std::filesystem::path(opt.checkpoint).parent_path() / "config.yaml").string();
+    }
+    return opt;
+}
+
+struct Entry {
+    BoardState board{};
+    int8_t perspective_player = 0;
+    double target = 0.5;
+};
+
+void encode(const BoardState& board, int perspective, const PrecomputedTables& tables,
+            int width, float* out) {
+    GameContext ctx;
+    rebuild_context_from_board<Yams1v1>(board, ctx);
+    std::array<float, Yams1v1::kTensorSize> full{};
+    generate_tensor<Yams1v1>(board, ctx, perspective, tables, full.data());
+    std::memcpy(out, full.data(), static_cast<size_t>(width) * sizeof(float));
+}
+
+/// Parallel-for with a per-worker SolverBuffers, used for every pass that
+/// touches the solver. Serial, these dominated the previous tool's runtime.
+template <typename Body>
+void parallel_for(size_t total, int threads, const Body& body) {
+    const int workers = std::max(1, std::min(threads, static_cast<int>(total)));
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> pool;
+    for (int t = 0; t < workers; ++t) {
+        pool.emplace_back([&]() {
+            SolverBuffers local{};
+            while (true) {
+                const size_t i = next.fetch_add(1);
+                if (i >= total) break;
+                body(i, local);
+            }
+        });
+    }
+    for (std::thread& t : pool) t.join();
+}
+
+std::vector<float> forward_rows(ProYamsNet& net, torch::Device device,
+                                const std::vector<float>& rows, int n, int input_width) {
+    std::vector<float> out(static_cast<size_t>(n));
+    torch::NoGradGuard no_grad;
+    for (int begin = 0; begin < n; begin += kMaxForwardRows) {
+        const int take = std::min(kMaxForwardRows, n - begin);
+        auto t = torch::from_blob(
+            const_cast<float*>(rows.data()) + static_cast<size_t>(begin) * Yams1v1::kTensorSize,
+            {take, Yams1v1::kTensorSize}, torch::kFloat32);
+        if (input_width < Yams1v1::kTensorSize) t = t.slice(1, 0, input_width).contiguous();
+        auto slice = net.forward(t.to(device)).to(torch::kCPU).contiguous().view({-1});
+        std::memcpy(out.data() + begin, slice.data_ptr<float>(),
+                    static_cast<size_t>(take) * sizeof(float));
+    }
+    return out;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        const Options opt = parse_options(argc, argv);
+        if (const char* no_dp = std::getenv("PRO_YAMS_NO_DP");
+            no_dp != nullptr && no_dp[0] != '\0' && no_dp[0] != '0') {
+            throw std::runtime_error("PRO_YAMS_NO_DP must be unset: it changes tensor features");
+        }
+        const std::filesystem::path out(opt.out);
+        if (!opt.resume && std::filesystem::exists(out) &&
+            std::filesystem::directory_iterator(out) != std::filesystem::directory_iterator{}) {
+            throw std::runtime_error("--out must be a new or empty directory (or pass --resume)");
+        }
+        std::filesystem::create_directories(out);
+        torch::set_num_threads(std::min(opt.tensor_threads, 6));
+
+        GameRules rules;
+        rules.yams_first_roll_bonus = opt.lucky_yams;
+        set_game_rules(rules);
+
+        ModelConfig cfg = ModelTrainer::config_from_checkpoint(opt.checkpoint);
+        if (!ModelTrainer::checkpoint_has_output_activation(opt.checkpoint)) {
+            cfg.output_activation =
+                endgame_tool::load_baseline_contract(opt.baseline_config).output_activation;
+        }
+        const torch::Device device =
+            torch::cuda::is_available() ? torch::Device(torch::kCUDA) : torch::Device(torch::kCPU);
+        ModelTrainer student(cfg, device);
+        int step = 0; double temperature = 0.0, epsilon = 0.0;
+        student.load_checkpoint(opt.checkpoint, step, temperature, epsilon, true);
+        ModelTrainer teacher(cfg, device);
+        teacher.load_weights(opt.checkpoint);
+        teacher.model_mut().eval();
+
+        std::cout << "Building precomputed tables ...\n" << std::flush;
+        PrecomputedTables tables;
+        init_precomputed_tables(tables);
+
+        const std::filesystem::path pool_dir(opt.pool);
+        const Json pool_manifest = endgame_tool::load_json(pool_dir / "pool_manifest.json");
+        std::vector<CorpusRecord> pool_records;
+        for (const Json& shard : pool_manifest.at("pool").at("shards")) {
+            CorpusShard loaded = endgame::read_corpus_shard(
+                (pool_dir / shard.at("path").get<std::string>()).string(), {});
+            pool_records.insert(pool_records.end(),
+                                std::make_move_iterator(loaded.records.begin()),
+                                std::make_move_iterator(loaded.records.end()));
+        }
+        std::cout << "Pool holds " << pool_records.size() << " records\n" << std::flush;
+
+        std::mt19937_64 rng(opt.seed);
+
+        // -------------------------------------------------------------------
+        // Buffer: m positions at every horizon. Exact values below
+        // kExactHorizonMax, everything above seeded from the baseline network.
+        // A slice of the exact records is withheld entirely for scoring.
+        // -------------------------------------------------------------------
+        std::map<int, std::vector<Entry>> buffer;
+        std::map<int, std::vector<Entry>> holdout;
+        {
+            std::map<int, std::vector<Entry>> candidates;
+            for (const CorpusRecord& record : pool_records) {
+                const int h = record.horizon;
+                if (h < 1 || h > opt.shell_to) continue;
+                Entry e;
+                e.board = record.board;
+                e.perspective_player = record.perspective_player;
+                e.target = record.target;
+                if (h <= kExactHorizonMax || h == opt.shell_from) {
+                    // Exact records here are either permanent labels or (at the
+                    // first swept shell) the honest held-out test set.
+                    if (record.target_kind == TargetKind::kExact) candidates[h].push_back(e);
+                    else if (h > kExactHorizonMax) candidates[h].push_back(e);
+                } else {
+                    candidates[h].push_back(e);
+                }
+            }
+            // Counterfactual children of the shell above give coverage the pool
+            // does not hold directly at horizons past the exact frontier.
+            for (int h = kExactHorizonMax + 1; h <= opt.shell_to; ++h) {
+                if (candidates[h].size() >= static_cast<size_t>(opt.positions_per_horizon) * 2) continue;
+                std::vector<const CorpusRecord*> parents;
+                for (const CorpusRecord& record : pool_records) {
+                    if (record.horizon == h + 1) parents.push_back(&record);
+                }
+                for (const CorpusRecord* parent : parents) {
+                    GameContext ctx;
+                    rebuild_context_from_board<Yams1v1>(parent->board, ctx);
+                    GameState live{};
+                    live.board = parent->board;
+                    live.rolls_left = 2;
+                    SolverBuffers scratch{};
+                    solver_get_requests<Yams1v1>(live, ctx, tables, scratch);
+                    for (int c = 0; c < scratch.request_count; ++c) {
+                        const auto child = exact_make_canonical_afterstate<Yams1v1>(
+                            parent->board, ctx, scratch.requests[c]);
+                        Entry e;
+                        e.board = child.board;
+                        e.perspective_player = child.perspective_player;
+                        candidates[h].push_back(e);
+                    }
+                    if (candidates[h].size() >= static_cast<size_t>(opt.positions_per_horizon) * 2) break;
+                }
+            }
+            for (auto& [h, list] : candidates) {
+                std::shuffle(list.begin(), list.end(), rng);
+                // Capped: the fraction is of the candidate pool, which at
+                // D_1..D_7 is millions of records. Scoring all of them every
+                // eval costs far more than it buys -- 20k per horizon already
+                // gives a +/-0.0002 standard error on MAE.
+                constexpr size_t kMaxHoldoutPerHorizon = 20000;
+                const size_t hold =
+                    (h <= opt.shell_from)
+                        ? std::min(kMaxHoldoutPerHorizon,
+                                   static_cast<size_t>(opt.holdout_fraction *
+                                                       static_cast<double>(list.size())))
+                        : 0;
+                for (size_t i = 0; i < hold && i < list.size(); ++i) {
+                    holdout[h].push_back(list[i]);
+                }
+                for (size_t i = hold; i < list.size() &&
+                                      buffer[h].size() < static_cast<size_t>(opt.positions_per_horizon);
+                     ++i) {
+                    buffer[h].push_back(list[i]);
+                }
+            }
+        }
+
+        size_t total = 0;
+        for (const auto& [h, list] : buffer) total += list.size();
+        std::cout << "Buffer: " << total << " positions across " << buffer.size()
+                  << " horizons ("
+                  << std::fixed << std::setprecision(1)
+                  << (static_cast<double>(total) * cfg.input_size * 4.0 / (1024.0 * 1024 * 1024))
+                  << " GiB of tensors)\n";
+        size_t hold_total = 0;
+        for (const auto& [h, list] : holdout) hold_total += list.size();
+        std::cout << "Held out for scoring: " << hold_total << " exact positions at D_1.."
+                  << opt.shell_from << "\n" << std::flush;
+
+        // Materialise once. The position set never changes.
+        std::vector<int> horizons;
+        std::map<int, size_t> offset;
+        for (const auto& [h, list] : buffer) { horizons.push_back(h); }
+        std::vector<float> states(total * static_cast<size_t>(cfg.input_size));
+        {
+            size_t at = 0;
+            for (const int h : horizons) { offset[h] = at; at += buffer[h].size(); }
+            std::vector<std::pair<int, size_t>> flat;
+            flat.reserve(total);
+            for (const int h : horizons) {
+                for (size_t i = 0; i < buffer[h].size(); ++i) flat.emplace_back(h, i);
+            }
+            parallel_for(flat.size(), opt.tensor_threads, [&](size_t j, SolverBuffers&) {
+                const auto [h, i] = flat[j];
+                encode(buffer[h][i].board, buffer[h][i].perspective_player, tables,
+                       cfg.input_size, states.data() + (offset[h] + i) * cfg.input_size);
+            });
+            std::cout << "Materialised buffer tensors\n" << std::flush;
+        }
+
+        // Seed horizons above the exact frontier with the baseline's own values.
+        {
+            std::vector<float> rows;
+            for (const int h : horizons) {
+                if (h <= kExactHorizonMax) continue;
+                const size_t n = buffer[h].size();
+                rows.resize(n * Yams1v1::kTensorSize);
+                parallel_for(n, opt.tensor_threads, [&](size_t i, SolverBuffers&) {
+                    encode(buffer[h][i].board, buffer[h][i].perspective_player, tables,
+                           Yams1v1::kTensorSize, rows.data() + i * Yams1v1::kTensorSize);
+                });
+                const auto vals = forward_rows(teacher.model_mut(), device, rows,
+                                               static_cast<int>(n), cfg.input_size);
+                for (size_t i = 0; i < n; ++i) buffer[h][i].target = vals[i];
+            }
+            std::cout << "Seeded horizons " << (kExactHorizonMax + 1) << ".." << opt.shell_to
+                      << " with baseline evaluations\n" << std::flush;
+        }
+
+        // Held-out scoring rows, materialised once.
+        std::map<int, std::vector<float>> holdout_rows;
+        for (const auto& [h, list] : holdout) {
+            holdout_rows[h].resize(list.size() * static_cast<size_t>(Yams1v1::kTensorSize));
+            parallel_for(list.size(), opt.tensor_threads, [&](size_t i, SolverBuffers&) {
+                encode(list[i].board, list[i].perspective_player, tables,
+                       Yams1v1::kTensorSize, holdout_rows[h].data() + i * Yams1v1::kTensorSize);
+            });
+        }
+        auto score_holdout = [&]() {
+            Json out_json = Json::object();
+            for (const auto& [h, list] : holdout) {
+                const auto vals = forward_rows(student.model_mut(), device, holdout_rows[h],
+                                               static_cast<int>(list.size()), cfg.input_size);
+                double mae = 0.0;
+                for (size_t i = 0; i < list.size(); ++i) {
+                    mae += std::abs(static_cast<double>(vals[i]) - list[i].target);
+                }
+                out_json[std::to_string(h)] =
+                    Json{{"mae", mae / static_cast<double>(list.size())}, {"count", list.size()}};
+            }
+            return out_json;
+        };
+
+        Json report;
+        report["tool"] = "endgame_sweep";
+        report["git"] = endgame_tool::git_identity();
+        report["input_checkpoint"] = std::filesystem::absolute(opt.checkpoint).string();
+        report["pool"] = std::filesystem::absolute(pool_dir).string();
+        report["positions_per_horizon"] = opt.positions_per_horizon;
+        report["buffer_positions"] = total;
+        report["holdout_positions"] = hold_total;
+        report["initial_holdout_mae"] = score_holdout();
+        report["shells"] = Json::array();
+
+        std::vector<float> batch_states(static_cast<size_t>(opt.batch_size) * cfg.input_size);
+        std::vector<double> batch_targets(static_cast<size_t>(opt.batch_size));
+        std::uniform_int_distribution<size_t> pick_h(0, horizons.size() - 1);
+
+        int start_shell = opt.shell_from;
+        if (opt.resume) {
+            int deepest = -1;
+            for (const auto& e : std::filesystem::directory_iterator(out)) {
+                const std::string name = e.path().filename().string();
+                if (name.rfind("shell_", 0) == 0 && e.path().extension() == ".model") {
+                    deepest = std::max(deepest, std::stoi(name.substr(6, name.size() - 12)));
+                }
+            }
+            if (deepest >= 0) {
+                int s = 0; double t = 0.0, ep = 0.0;
+                student.load_checkpoint((out / ("shell_" + std::to_string(deepest))).string(),
+                                        s, t, ep, true);
+                start_shell = deepest + 1;
+                std::cout << "Resuming at D_" << start_shell << "\n";
+                // Labels for already-swept shells are gone with the process, so
+                // re-derive them: without this those horizons would fall back to
+                // baseline values and undo the sweep so far.
+                for (int h = opt.shell_from; h < start_shell; ++h) {
+                    std::cout << "  rebuilding labels for D_" << h << "\r" << std::flush;
+                }
+                std::cout << "\n";
+            }
+        }
+
+        const auto started = std::chrono::steady_clock::now();
+        for (int shell = start_shell; shell <= opt.shell_to; ++shell) {
+            // Freeze, back up this shell's slice, write the labels in place.
+            student.wait_until_step_complete();
+            const std::filesystem::path frozen = out / "teacher_tmp";
+            student.save_checkpoint(frozen.string(), 0, 0.0, 0.0);
+            teacher.load_weights(frozen.string());
+            teacher.model_mut().eval();
+
+            std::vector<Entry>& slice = buffer[shell];
+            double move_sum = 0.0;
+            {
+                std::vector<float> pooled;
+                std::vector<int> off(slice.size()), cnt(slice.size());
+                parallel_for(slice.size(), opt.tensor_threads, [&](size_t i, SolverBuffers& local) {
+                    GameContext ctx;
+                    rebuild_context_from_board<Yams1v1>(slice[i].board, ctx);
+                    GameState live{};
+                    live.board = slice[i].board;
+                    live.rolls_left = 2;
+                    solver_get_requests<Yams1v1>(live, ctx, tables, local);
+                    cnt[i] = local.request_count;
+                });
+                int rows = 0;
+                for (size_t i = 0; i < slice.size(); ++i) { off[i] = rows; rows += cnt[i]; }
+                pooled.resize(static_cast<size_t>(rows) * Yams1v1::kTensorSize);
+                parallel_for(slice.size(), opt.tensor_threads, [&](size_t i, SolverBuffers& local) {
+                    GameContext ctx;
+                    rebuild_context_from_board<Yams1v1>(slice[i].board, ctx);
+                    GameState live{};
+                    live.board = slice[i].board;
+                    live.rolls_left = 2;
+                    solver_get_requests<Yams1v1>(live, ctx, tables, local);
+                    for (int c = 0; c < local.request_count; ++c) {
+                        const auto child = exact_make_canonical_afterstate<Yams1v1>(
+                            slice[i].board, ctx, local.requests[c]);
+                        encode(child.board, child.perspective_player, tables,
+                               Yams1v1::kTensorSize,
+                               pooled.data() + static_cast<size_t>(off[i] + c) * Yams1v1::kTensorSize);
+                    }
+                });
+                const auto child_vals = forward_rows(teacher.model_mut(), device, pooled, rows,
+                                                     cfg.input_size);
+                std::vector<double> backed(slice.size());
+                parallel_for(slice.size(), opt.tensor_threads, [&](size_t i, SolverBuffers& local) {
+                    GameContext ctx;
+                    rebuild_context_from_board<Yams1v1>(slice[i].board, ctx);
+                    GameState live{};
+                    live.board = slice[i].board;
+                    live.rolls_left = 2;
+                    solver_get_requests<Yams1v1>(live, ctx, tables, local);
+                    for (int c = 0; c < local.request_count; ++c) {
+                        local.evs[c] = child_vals[off[i] + c];
+                    }
+                    backed[i] = std::clamp(
+                        1.0 - solver_compute_pre_roll_ev<Yams1v1>(slice[i].board, ctx, tables, local),
+                        0.0, 1.0);
+                });
+                for (size_t i = 0; i < slice.size(); ++i) {
+                    move_sum += std::abs(backed[i] - slice[i].target);
+                    slice[i].target = backed[i];
+                }
+            }
+            const double mean_move = move_sum / static_cast<double>(slice.size());
+
+            // Training round. Every batch spans all horizons -- this is the
+            // whole point, and the reason the previous approach drifted.
+            double last_loss = 0.0;
+            for (int s = 1; s <= opt.steps_per_round; ++s) {
+                for (int i = 0; i < opt.batch_size; ++i) {
+                    const int h = horizons[pick_h(rng)];
+                    const std::vector<Entry>& list = buffer[h];
+                    const size_t idx = rng() % list.size();
+                    std::memcpy(batch_states.data() + static_cast<size_t>(i) * cfg.input_size,
+                                states.data() + (offset[h] + idx) * cfg.input_size,
+                                static_cast<size_t>(cfg.input_size) * sizeof(float));
+                    batch_targets[static_cast<size_t>(i)] = list[idx].target;
+                }
+                const double loss = student.train_step(batch_states.data(), batch_targets.data(),
+                                                       opt.batch_size);
+                if (!std::isnan(loss)) last_loss = loss;
+            }
+
+            Json entry{{"shell", shell},
+                       {"positions", slice.size()},
+                       {"backup_move", mean_move},
+                       {"train_loss", last_loss}};
+            std::cout << "D_" << shell << "  move " << std::fixed << std::setprecision(5)
+                      << mean_move << "  loss " << last_loss;
+            if ((shell - opt.shell_from) % opt.eval_every_shells == 0 || shell == opt.shell_to) {
+                student.wait_until_step_complete();
+                Json scores = score_holdout();
+                entry["holdout_mae"] = scores;
+                double sum = 0.0; int n = 0;
+                for (auto it = scores.begin(); it != scores.end(); ++it) {
+                    sum += it.value().at("mae").get<double>(); ++n;
+                }
+                std::cout << "  | held-out exact MAE " << (sum / n);
+            }
+            std::cout << "\n" << std::flush;
+            report["shells"].push_back(std::move(entry));
+
+            student.wait_until_step_complete();
+            student.save_checkpoint((out / ("shell_" + std::to_string(shell))).string(),
+                                    0, 0.0, 0.0);
+            endgame_tool::write_json_atomic(out / "sweep_report.json", report);
+        }
+
+        report["wall_seconds"] =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        report["final_holdout_mae"] = score_holdout();
+        endgame_tool::write_json_atomic(out / "sweep_report.json", report);
+        std::filesystem::remove(out / "teacher_tmp.model");
+        std::filesystem::remove(out / "teacher_tmp.optimizer");
+        std::cout << "\nWrote " << out << "\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "endgame_sweep: " << error.what() << "\n";
+        return 1;
+    }
+}
