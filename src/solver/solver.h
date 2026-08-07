@@ -4,6 +4,7 @@
 #include <limits>
 #include <string>
 
+#include "engine/board_state.h"
 #include "engine/constants.h"
 #include "engine/game_context.h"
 #include "engine/game_flow.h"
@@ -109,6 +110,21 @@ template <typename Traits>
 void solver_get_requests(const GameStateT<Traits>& state,
                          const GameContextT<Traits>& ctx,
                          const PrecomputedTables& tables, SolverBuffers& buffers);
+
+/// Compute the value before the first roll of a turn, independent of any
+/// concrete dice or rolls-left state.  solver_get_requests must already have
+/// populated buffers.requests and its request maps, and the caller must have
+/// filled buffers.evs.
+///
+/// When Lucky Yams is enabled, each five-of-a-kind first-roll outcome uses the
+/// best legal wildcard afterstate, matching solver_resolve's concrete branch.
+/// If only Turbo cells remain, the V1 layer also observes the rule that a
+/// second reroll is unavailable.
+template <typename Traits>
+double solver_compute_pre_roll_ev(const BoardStateT<Traits>& board,
+                                  const GameContextT<Traits>& ctx,
+                                  const PrecomputedTables& tables,
+                                  SolverBuffers& buffers);
 
 /// Step 2: Given buffers.evs filled by the caller, compute the best action
 /// via expectimax DP over reroll layers.

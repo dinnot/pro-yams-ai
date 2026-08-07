@@ -14,13 +14,39 @@ protected:
         if (!initialised) { init_precomputed_tables(tables); initialised = true; }
     }
     void SetUp() override {
+        set_game_rules(GameRules{});
         RNG rng(seed_++);
         init_game(gs, ctx, rng);
     }
+    void TearDown() override { set_game_rules(GameRules{}); }
     GameState gs;
     GameContext ctx;
-    SolverBuffers buffers;
+    SolverBuffers buffers{};
     static int seed_;
+
+    int find_request(int column, int row, int score) const {
+        for (int i = 0; i < buffers.request_count; ++i) {
+            const AfterstateRequest& request = buffers.requests[i];
+            if (request.placement.column == column &&
+                request.placement.row == row && request.score == score) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    double ordinary_pre_roll_from_v2() const {
+        const int held_none = tables.moves[0][0];
+        const int count = tables.transition_count[held_none];
+        const Transition* transitions =
+            tables.all_transitions.data() + tables.transition_offset[held_none];
+        double value = 0.0;
+        for (int i = 0; i < count; ++i) {
+            value += transitions[i].probability *
+                     buffers.v2[transitions[i].target_state_id];
+        }
+        return value;
+    }
 
     // Helper: fill buffers with constant EVs and resolve.
     SolverResult resolve_with_evs_greedy(double ev_value) {
@@ -273,4 +299,151 @@ TEST_F(SolverResolveTest, LuckyYams_PicksMaxScoringCell) {
     EXPECT_EQ(result.chosen_request_idx, target);
 
     set_game_rules(GameRules{});  // restore default
+}
+
+// ---------------------------------------------------------------------------
+// Dice-independent pre-roll evaluation and Lucky Yams substitution.
+// ---------------------------------------------------------------------------
+TEST_F(SolverResolveTest, PreRollLuckyYamsUsesExplicitWeightedSubstitution) {
+    gs.rolls_left = 2;
+    solver_get_requests(gs, ctx, tables, buffers);
+    for (int i = 0; i < buffers.request_count; ++i) buffers.evs[i] = 0.0;
+
+    const int wildcard_request = find_request(kColFree, kRowY, 100);
+    ASSERT_GE(wildcard_request, 0);
+    buffers.evs[wildcard_request] = 1.0;
+
+    set_game_rules(GameRules{/*yams_first_roll_bonus=*/false});
+    const double ordinary =
+        solver_compute_pre_roll_ev(gs.board, ctx, tables, buffers);
+    EXPECT_NEAR(ordinary, ordinary_pre_roll_from_v2(), 1e-15);
+
+    const int held_none = tables.moves[0][0];
+    const int count = tables.transition_count[held_none];
+    const Transition* transitions =
+        tables.all_transitions.data() + tables.transition_offset[held_none];
+    double expected = ordinary;
+    double yams_probability = 0.0;
+    for (int i = 0; i < count; ++i) {
+        const int sid = transitions[i].target_state_id;
+        const auto& dice = tables.id_to_state[sid];
+        if (dice.front() != dice.back()) continue;
+        yams_probability += transitions[i].probability;
+        expected += transitions[i].probability *
+                    (buffers.evs[wildcard_request] - buffers.v2[sid]);
+    }
+
+    set_game_rules(GameRules{/*yams_first_roll_bonus=*/true});
+    const double corrected =
+        solver_compute_pre_roll_ev(gs.board, ctx, tables, buffers);
+    EXPECT_NEAR(yams_probability, 6.0 / 7776.0, 1e-15);
+    EXPECT_NEAR(corrected, expected, 1e-15);
+    EXPECT_GT(corrected, ordinary);
+}
+
+TEST_F(SolverResolveTest, PreRollRuleDisabledRetainsOrdinaryV2Average) {
+    gs.rolls_left = 2;
+    solver_get_requests(gs, ctx, tables, buffers);
+    for (int i = 0; i < buffers.request_count; ++i) {
+        buffers.evs[i] = static_cast<double>((i * 37) % 101) / 100.0;
+    }
+
+    set_game_rules(GameRules{/*yams_first_roll_bonus=*/false});
+    const double actual =
+        solver_compute_pre_roll_ev(gs.board, ctx, tables, buffers);
+    EXPECT_NEAR(actual, ordinary_pre_roll_from_v2(), 1e-15);
+}
+
+TEST_F(SolverResolveTest, ConcreteAndPreRollLuckyYamsUseSameWildcardValue) {
+    gs.rolls_left = 2;
+    solver_get_requests(gs, ctx, tables, buffers);
+    for (int i = 0; i < buffers.request_count; ++i) buffers.evs[i] = 0.0;
+
+    const int wildcard_request = find_request(kColFree, kRowY, 100);
+    ASSERT_GE(wildcard_request, 0);
+    buffers.evs[wildcard_request] = 1.0;
+
+    set_game_rules(GameRules{/*yams_first_roll_bonus=*/false});
+    const double ordinary =
+        solver_compute_pre_roll_ev(gs.board, ctx, tables, buffers);
+    double expected_corrected = ordinary;
+    const int held_none = tables.moves[0][0];
+    const int count = tables.transition_count[held_none];
+    const Transition* transitions =
+        tables.all_transitions.data() + tables.transition_offset[held_none];
+    for (int i = 0; i < count; ++i) {
+        const int sid = transitions[i].target_state_id;
+        const auto& dice = tables.id_to_state[sid];
+        if (dice.front() == dice.back()) {
+            expected_corrected += transitions[i].probability *
+                                  (buffers.evs[wildcard_request] -
+                                   buffers.v2[sid]);
+        }
+    }
+
+    set_game_rules(GameRules{/*yams_first_roll_bonus=*/true});
+    const double corrected =
+        solver_compute_pre_roll_ev(gs.board, ctx, tables, buffers);
+
+    for (int i = 0; i < kNumDice; ++i) gs.dice[i] = 3;
+    const SolverResult concrete =
+        solver_resolve_greedy(gs, ctx, tables, buffers);
+    ASSERT_TRUE(concrete.should_place);
+    EXPECT_EQ(concrete.chosen_request_idx, wildcard_request);
+    EXPECT_DOUBLE_EQ(concrete.expected_value, buffers.evs[wildcard_request]);
+    EXPECT_NEAR(corrected, expected_corrected, 1e-15);
+}
+
+TEST_F(SolverResolveTest, InitialRollTransitionProbabilitySumsToOne) {
+    const int held_none = tables.moves[0][0];
+    const int count = tables.transition_count[held_none];
+    const Transition* transitions =
+        tables.all_transitions.data() + tables.transition_offset[held_none];
+    double probability = 0.0;
+    for (int i = 0; i < count; ++i)
+        probability += transitions[i].probability;
+    EXPECT_NEAR(probability, 1.0, 5e-15);
+}
+
+TEST_F(SolverResolveTest, PreRollIsDeterministicAndDiceIndependent) {
+    gs.rolls_left = 2;
+    solver_get_requests(gs, ctx, tables, buffers);
+    for (int i = 0; i < buffers.request_count; ++i) {
+        buffers.evs[i] = static_cast<double>((i * 19) % 89) / 88.0;
+    }
+
+    const double first =
+        solver_compute_pre_roll_ev(gs.board, ctx, tables, buffers);
+    for (int i = 0; i < kNumDice; ++i) gs.dice[i] = 6 - i;
+    gs.rolls_left = 0;
+    const double second =
+        solver_compute_pre_roll_ev(gs.board, ctx, tables, buffers);
+    EXPECT_DOUBLE_EQ(first, second);
+}
+
+TEST_F(SolverResolveTest, PreRollV1CannotRerollWhenOnlyTurboRemains) {
+    gs.rolls_left = 2;
+    solver_get_requests(gs, ctx, tables, buffers);
+    for (int i = 0; i < buffers.request_count; ++i) buffers.evs[i] = 0.0;
+
+    const int target = find_request(kColFree, kRowY, 100);
+    ASSERT_GE(target, 0);
+    buffers.evs[target] = 1.0;
+    set_game_rules(GameRules{/*yams_first_roll_bonus=*/false});
+
+    // With ordinary non-Turbo cells available, an all-ones V1 state can gain
+    // value by rerolling toward the sole valuable all-sixes placement.
+    ctx.non_turbo_cells_remaining[gs.board.current_player] = 1;
+    solver_compute_pre_roll_ev(gs.board, ctx, tables, buffers);
+    int8_t all_ones[kNumDice] = {1, 1, 1, 1, 1};
+    const int all_ones_sid = get_dice_state_id(all_ones, tables);
+    ASSERT_GT(buffers.v1[all_ones_sid], buffers.stop_value[all_ones_sid]);
+
+    // The turn-start operator must honor the same rolls-left==1 force-place
+    // rule as concrete resolution once only Turbo cells remain.
+    ctx.non_turbo_cells_remaining[gs.board.current_player] = 0;
+    solver_compute_pre_roll_ev(gs.board, ctx, tables, buffers);
+    EXPECT_DOUBLE_EQ(buffers.v1[all_ones_sid],
+                     buffers.stop_value[all_ones_sid]);
+    EXPECT_EQ(buffers.best_mask_v1[all_ones_sid], -1);
 }

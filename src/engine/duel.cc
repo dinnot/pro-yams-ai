@@ -41,12 +41,9 @@ int crush_multiplier(int my_raw, int opp_raw) {
 // identical to the previous non-templated implementation.
 // ---------------------------------------------------------------------------
 template <typename Traits>
-std::array<int, kNumColumns> compute_duel_columns(
-    const BoardStateT<Traits>& board,
-    const GameContextT<Traits>& ctx) {
-    std::array<int, kNumColumns> column_points{};
-
-    for (int col = 0; col < kNumColumns; ++col) {
+int compute_duel_column(const BoardStateT<Traits>& board,
+                        const GameContextT<Traits>& ctx, int col) {
+    {
         // Step 1: Raw scores per player.
         int raw_score[Traits::kNumPlayers] = {};
         for (int p = 0; p < Traits::kNumPlayers; ++p) {
@@ -93,9 +90,18 @@ std::array<int, kNumColumns> compute_duel_columns(
                 col_points += diff * active_crush * coeff;
             }
         }
-        column_points[col] = col_points;
+        return col_points;
     }
+}
 
+template <typename Traits>
+std::array<int, kNumColumns> compute_duel_columns(
+    const BoardStateT<Traits>& board,
+    const GameContextT<Traits>& ctx) {
+    std::array<int, kNumColumns> column_points{};
+    for (int col = 0; col < kNumColumns; ++col) {
+        column_points[col] = compute_duel_column<Traits>(board, ctx, col);
+    }
     return column_points;
 }
 
@@ -121,3 +127,8 @@ template std::array<int, kNumColumns> compute_duel_columns<Yams1v1>(
     const BoardStateT<Yams1v1>&, const GameContextT<Yams1v1>&);
 template std::array<int, kNumColumns> compute_duel_columns<Yams2v2>(
     const BoardStateT<Yams2v2>&, const GameContextT<Yams2v2>&);
+
+template int compute_duel_column<Yams1v1>(const BoardStateT<Yams1v1>&,
+                                          const GameContextT<Yams1v1>&, int);
+template int compute_duel_column<Yams2v2>(const BoardStateT<Yams2v2>&,
+                                          const GameContextT<Yams2v2>&, int);

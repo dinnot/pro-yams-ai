@@ -48,3 +48,14 @@ template <typename Traits>
 std::array<int, kNumColumns> compute_duel_columns(
     const BoardStateT<Traits>& board,
     const GameContextT<Traits>& ctx);
+
+// ---------------------------------------------------------------------------
+// compute_duel_column — the contribution of a single column, identical to
+// compute_duel_columns()[column]. Columns are independent, so callers that
+// change one column at a time can rescore just that column instead of the
+// whole board. Reads only board.cells[*][column][*], board.coefficients[column],
+// ctx.upper_sum[*][column] and ctx.lower_has_scratch[*][column].
+// ---------------------------------------------------------------------------
+template <typename Traits>
+int compute_duel_column(const BoardStateT<Traits>& board,
+                        const GameContextT<Traits>& ctx, int column);

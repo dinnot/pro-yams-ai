@@ -6,8 +6,135 @@
 #include <limits>
 
 #include "engine/game_flow.h"
+#include "engine/game_rules.h"
 #include "engine/game_traits.h"
 #include "engine/scoring.h"
+
+namespace {
+
+// Map one legal cell to exactly the same wildcard request used by both the
+// concrete Lucky Yams branch and the dice-independent pre-roll operator.
+template <typename Traits>
+int lucky_yams_request_idx_for_cell(const BoardStateT<Traits>& board,
+                                    const GameContextT<Traits>& ctx,
+                                    const SolverBuffers& buffers, int cell_idx) {
+    const int p = board.current_player;
+    const int col = buffers.cell_cols[cell_idx];
+    const int row = buffers.cell_rows[cell_idx];
+    const int bonus =
+        calculate_yams_bonus_score<Traits>(row, p, col, board, ctx);
+    return (bonus > 0 && buffers.req_map[cell_idx][bonus] != -1)
+               ? buffers.req_map[cell_idx][bonus]
+               : buffers.scratch_map[cell_idx];
+}
+
+template <typename Traits>
+int best_lucky_yams_request_idx(const BoardStateT<Traits>& board,
+                                const GameContextT<Traits>& ctx,
+                                const SolverBuffers& buffers) {
+    double best_ev = -std::numeric_limits<double>::infinity();
+    int best_req = -1;
+    for (int c = 0; c < buffers.num_legal_cells; ++c) {
+        const int req_idx =
+            lucky_yams_request_idx_for_cell<Traits>(board, ctx, buffers, c);
+        if (req_idx >= 0 && buffers.evs[req_idx] > best_ev) {
+            best_ev = buffers.evs[req_idx];
+            best_req = req_idx;
+        }
+    }
+    return best_req;
+}
+
+void compute_v0_v1(const PrecomputedTables& tables, SolverBuffers& buffers,
+                   bool reroll_from_v1_allowed) {
+    for (int sid = 0; sid < kNumDiceStates; ++sid) {
+        double best_ev_stop = -std::numeric_limits<double>::infinity();
+        double best_ev_no_turbo = -std::numeric_limits<double>::infinity();
+        int16_t best_req_stop = -1;
+        int16_t best_req_no_turbo = -1;
+
+        for (int c = 0; c < buffers.num_legal_cells; ++c) {
+            const int col = buffers.cell_cols[c];
+            const int row = buffers.cell_rows[c];
+            const int raw = tables.score_tables.dice_score[sid][row];
+
+            const int req_idx = (raw > 0 && buffers.req_map[c][raw] != -1)
+                                    ? buffers.req_map[c][raw]
+                                    : buffers.scratch_map[c];
+
+            if (req_idx != -1) {
+                const double ev = buffers.evs[req_idx];
+                if (ev > best_ev_stop) {
+                    best_ev_stop = ev;
+                    best_req_stop = static_cast<int16_t>(req_idx);
+                }
+                if (col != kColTurbo && ev > best_ev_no_turbo) {
+                    best_ev_no_turbo = ev;
+                    best_req_no_turbo = static_cast<int16_t>(req_idx);
+                }
+            }
+        }
+        buffers.v0[sid] = best_ev_no_turbo;
+        buffers.best_request_idx[sid] = best_req_no_turbo;
+        buffers.stop_value[sid] = best_ev_stop;
+        buffers.stop_request_idx[sid] = best_req_stop;
+    }
+
+    // Fast-cache: EV of held configs transitioning into V0.
+    for (int hid = 0; hid < tables.num_held_configs; ++hid) {
+        const int count = tables.transition_count[hid];
+        const Transition* tr =
+            tables.all_transitions.data() + tables.transition_offset[hid];
+        double ev = 0.0;
+        for (int t = 0; t < count; ++t)
+            ev += tr[t].probability * buffers.v0[tr[t].target_state_id];
+        buffers.ev_held_v0[hid] = ev;
+    }
+
+    // Build V1.
+    for (int sid = 0; sid < kNumDiceStates; ++sid) {
+        double best_ev = buffers.stop_value[sid];
+        int16_t best_mask = -1;
+        if (reroll_from_v1_allowed) {
+            for (int mask = 0; mask < kNumHoldMasks; ++mask) {
+                const double ev = buffers.ev_held_v0[tables.moves[sid][mask]];
+                if (ev > best_ev) {
+                    best_ev = ev;
+                    best_mask = static_cast<int16_t>(mask);
+                }
+            }
+        }
+        buffers.v1[sid] = best_ev;
+        buffers.best_mask_v1[sid] = best_mask;
+    }
+}
+
+void compute_v2(const PrecomputedTables& tables, SolverBuffers& buffers) {
+    for (int hid = 0; hid < tables.num_held_configs; ++hid) {
+        const int count = tables.transition_count[hid];
+        const Transition* tr =
+            tables.all_transitions.data() + tables.transition_offset[hid];
+        double ev = 0.0;
+        for (int t = 0; t < count; ++t)
+            ev += tr[t].probability * buffers.v1[tr[t].target_state_id];
+        buffers.ev_held_v1[hid] = ev;
+    }
+
+    for (int sid = 0; sid < kNumDiceStates; ++sid) {
+        double best_ev = buffers.stop_value[sid];
+        for (int mask = 0; mask < kNumHoldMasks; ++mask) {
+            const double ev = buffers.ev_held_v1[tables.moves[sid][mask]];
+            if (ev > best_ev) best_ev = ev;
+        }
+        buffers.v2[sid] = best_ev;
+    }
+}
+
+bool is_yams_state(const std::array<int, 5>& dice) {
+    return dice.front() == dice.back();
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // solver_get_requests
@@ -122,6 +249,49 @@ int softmax_sample(const double* values, int count, double temperature, RNG& rng
 }
 
 // ---------------------------------------------------------------------------
+// solver_compute_pre_roll_ev
+// ---------------------------------------------------------------------------
+
+template <typename Traits>
+double solver_compute_pre_roll_ev(const BoardStateT<Traits>& board,
+                                  const GameContextT<Traits>& ctx,
+                                  const PrecomputedTables& tables,
+                                  SolverBuffers& buffers) {
+    assert(buffers.request_count > 0);
+    assert(buffers.num_legal_cells > 0);
+
+    const int p = board.current_player;
+    compute_v0_v1(tables, buffers,
+                  ctx.non_turbo_cells_remaining[p] > 0);
+    compute_v2(tables, buffers);
+
+    int lucky_req_idx = -1;
+    if (game_rules().yams_first_roll_bonus) {
+        lucky_req_idx =
+            best_lucky_yams_request_idx<Traits>(board, ctx, buffers);
+        assert(lucky_req_idx >= 0);
+    }
+
+    const int held_id_none = tables.moves[0][0];
+    const int count_none = tables.transition_count[held_id_none];
+    const Transition* tr_none =
+        tables.all_transitions.data() + tables.transition_offset[held_id_none];
+    double pre_roll = 0.0;
+    for (int t = 0; t < count_none; ++t) {
+        const int sid = tr_none[t].target_state_id;
+        const double outcome_ev =
+            lucky_req_idx >= 0 && is_yams_state(tables.id_to_state[sid])
+                ? buffers.evs[lucky_req_idx]
+                : buffers.v2[sid];
+        pre_roll += tr_none[t].probability * outcome_ev;
+    }
+
+    buffers.pre_roll_ev = pre_roll;
+    buffers.dp_computed = true;
+    return pre_roll;
+}
+
+// ---------------------------------------------------------------------------
 // solver_resolve
 // ---------------------------------------------------------------------------
 
@@ -149,12 +319,8 @@ SolverResult solver_resolve(const GameStateT<Traits>& state,
         int    best_req = -1;
 
         for (int c = 0; c < buffers.num_legal_cells; ++c) {
-            int col = buffers.cell_cols[c];
-            int row = buffers.cell_rows[c];
-            int bonus = calculate_yams_bonus_score<Traits>(row, p, col, state.board, ctx);
-            int req_idx = (bonus > 0 && buffers.req_map[c][bonus] != -1)
-                          ? buffers.req_map[c][bonus]
-                          : buffers.scratch_map[c];
+            const int req_idx = lucky_yams_request_idx_for_cell<Traits>(
+                state.board, ctx, buffers, c);
             if (req_idx < 0) continue;
 
             double ev = buffers.evs[req_idx];
@@ -199,97 +365,11 @@ SolverResult solver_resolve(const GameStateT<Traits>& state,
     // Build V0, V1, V2 efficiently by computing expected values per held config
     // -----------------------------------------------------------------------
     if (!buffers.dp_computed) {
-        for (int sid = 0; sid < kNumDiceStates; ++sid) {
-            double best_ev_stop = -std::numeric_limits<double>::infinity();
-            double best_ev_no_turbo = -std::numeric_limits<double>::infinity();
-            int16_t best_req_stop = -1;
-            int16_t best_req_no_turbo = -1;
-
-            for (int c = 0; c < buffers.num_legal_cells; ++c) {
-                int col = buffers.cell_cols[c];
-                int row = buffers.cell_rows[c];
-                int raw = tables.score_tables.dice_score[sid][row];
-
-                int req_idx = (raw > 0 && buffers.req_map[c][raw] != -1)
-                              ? buffers.req_map[c][raw]
-                              : buffers.scratch_map[c];
-
-                if (req_idx != -1) {
-                    double ev = buffers.evs[req_idx];
-                    if (ev > best_ev_stop) {
-                        best_ev_stop = ev;
-                        best_req_stop = static_cast<int16_t>(req_idx);
-                    }
-                    if (col != kColTurbo) {
-                        if (ev > best_ev_no_turbo) {
-                            best_ev_no_turbo = ev;
-                            best_req_no_turbo = static_cast<int16_t>(req_idx);
-                        }
-                    }
-                }
-            }
-            buffers.v0[sid] = best_ev_no_turbo;
-            buffers.best_request_idx[sid] = best_req_no_turbo;
-            buffers.stop_value[sid] = best_ev_stop;
-            buffers.stop_request_idx[sid] = best_req_stop;
-        }
-
-        // Fast-cache: EV of held configs transitioning into V0
-        for (int hid = 0; hid < tables.num_held_configs; ++hid) {
-            int count = tables.transition_count[hid];
-            const Transition* tr = tables.all_transitions.data() + tables.transition_offset[hid];
-            double ev = 0.0;
-            for (int t = 0; t < count; ++t) {
-                ev += tr[t].probability * buffers.v0[tr[t].target_state_id];
-            }
-            buffers.ev_held_v0[hid] = ev;
-        }
-
-        // Build V1
-        for (int sid = 0; sid < kNumDiceStates; ++sid) {
-            double best_ev = buffers.stop_value[sid];
-            int16_t best_mask = -1;
-            for (int mask = 0; mask < kNumHoldMasks; ++mask) {
-                double ev = buffers.ev_held_v0[tables.moves[sid][mask]];
-                if (ev > best_ev) {
-                    best_ev = ev;
-                    best_mask = static_cast<int16_t>(mask);
-                }
-            }
-            buffers.v1[sid] = best_ev;
-            buffers.best_mask_v1[sid] = best_mask;
-        }
-
-        // Gated V2 & Pre-roll
         if (config.compute_pre_roll_ev) {
-            for (int hid = 0; hid < tables.num_held_configs; ++hid) {
-                int count = tables.transition_count[hid];
-                const Transition* tr = tables.all_transitions.data() + tables.transition_offset[hid];
-                double ev = 0.0;
-                for (int t = 0; t < count; ++t) {
-                    ev += tr[t].probability * buffers.v1[tr[t].target_state_id];
-                }
-                buffers.ev_held_v1[hid] = ev;
-            }
-
-            for (int sid = 0; sid < kNumDiceStates; ++sid) {
-                double best_ev = buffers.stop_value[sid];
-                for (int mask = 0; mask < kNumHoldMasks; ++mask) {
-                    double ev = buffers.ev_held_v1[tables.moves[sid][mask]];
-                    if (ev > best_ev) best_ev = ev;
-                }
-                buffers.v2[sid] = best_ev;
-            }
-
-            int held_id_none = tables.moves[0][0];
-            int count_none = tables.transition_count[held_id_none];
-            const Transition* tr_none = tables.all_transitions.data() + tables.transition_offset[held_id_none];
-            double pre_roll = 0.0;
-            for (int t = 0; t < count_none; ++t) {
-                pre_roll += tr_none[t].probability * buffers.v2[tr_none[t].target_state_id];
-            }
-            buffers.pre_roll_ev = pre_roll;
+            solver_compute_pre_roll_ev<Traits>(state.board, ctx, tables, buffers);
         } else {
+            compute_v0_v1(tables, buffers,
+                          ctx.non_turbo_cells_remaining[p] > 0);
             buffers.pre_roll_ev = 0.0;
         }
 
@@ -519,6 +599,12 @@ template void solver_get_requests<Yams1v1>(const GameStateT<Yams1v1>&,
 template void solver_get_requests<Yams2v2>(const GameStateT<Yams2v2>&,
                                            const GameContextT<Yams2v2>&,
                                            const PrecomputedTables&, SolverBuffers&);
+template double solver_compute_pre_roll_ev<Yams1v1>(
+    const BoardStateT<Yams1v1>&, const GameContextT<Yams1v1>&,
+    const PrecomputedTables&, SolverBuffers&);
+template double solver_compute_pre_roll_ev<Yams2v2>(
+    const BoardStateT<Yams2v2>&, const GameContextT<Yams2v2>&,
+    const PrecomputedTables&, SolverBuffers&);
 template SolverResult solver_resolve<Yams1v1>(const GameStateT<Yams1v1>&,
                                               const GameContextT<Yams1v1>&,
                                               const PrecomputedTables&, SolverBuffers&,
