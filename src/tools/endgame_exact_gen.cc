@@ -67,6 +67,9 @@ struct Options {
     int batch_games = 32;
     int inference_batch = 8192;
     int solver_threads = 1;
+    // Defaults to solver_threads: both answer "how many cores may this tool
+    // use", just in different phases. Output is identical at any value.
+    int game_threads = 0;
     int tensor_check_roots = 32;
     uint64_t seed = 20260805;
     uint64_t split_seed = 1701;
@@ -173,6 +176,7 @@ void usage() {
         << "  --batch-games N            concurrent game cohort, default 32\n"
         << "  --inference-batch N        preservation inference chunk, default 8192\n"
         << "  --solver-threads N         exact root workers, default 1\n"
+        << "  --game-threads N           self-play cohort workers, default = --solver-threads\n"
         << "  --tensor-check-roots N     request/stored tensor checks, default 32\n"
         << "  --seed N                   default 20260805\n"
         << "  --split-seed N             default 1701\n"
@@ -217,6 +221,7 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--batch-games") opt.batch_games = std::stoi(next("--batch-games"));
         else if (arg == "--inference-batch") opt.inference_batch = std::stoi(next("--inference-batch"));
         else if (arg == "--solver-threads") opt.solver_threads = std::stoi(next("--solver-threads"));
+        else if (arg == "--game-threads") opt.game_threads = std::stoi(next("--game-threads"));
         else if (arg == "--tensor-check-roots") opt.tensor_check_roots = std::stoi(next("--tensor-check-roots"));
         else if (arg == "--seed") opt.seed = std::stoull(next("--seed"));
         else if (arg == "--split-seed") opt.split_seed = std::stoull(next("--split-seed"));
@@ -278,6 +283,7 @@ Options parse_options(int argc, char** argv) {
         opt.tensor_check_roots < 0) {
         throw std::runtime_error("generator counts and max horizon are invalid");
     }
+    if (opt.game_threads <= 0) opt.game_threads = opt.solver_threads;
     opt.batch_games = std::min(opt.batch_games, opt.games);
     if (opt.baseline_config.empty()) {
         opt.baseline_config =
@@ -331,94 +337,149 @@ void run_model(ProYamsNet& model, torch::Device device, float* latest_rows,
     for (int i = 0; i < rows; ++i) output_values[static_cast<size_t>(i)] = ptr[i];
 }
 
+// ---------------------------------------------------------------------------
+// Game generation.
+//
+// The tensor pass dominates: generate_tensor_batch is ~81% of self-play CPU,
+// and it used to run one game at a time inside a cohort while the GPU sat
+// idle between forwards. Cohorts are independent, so each worker takes whole
+// cohorts and does its own batched forward. Output is unaffected by the thread
+// count: a game's dice come from an RNG seeded off its global game_id, and
+// results are written by index rather than appended.
+//
+// This matters most for the shallow-K augmentation runs, where solving is
+// nearly free and generation is the entire cost.
+// ---------------------------------------------------------------------------
 std::vector<CompletedGame> generate_games(const Options& opt, ProYamsNet& model,
                                           torch::Device device,
                                           const PrecomputedTables& tables) {
-    std::vector<CompletedGame> completed;
-    completed.reserve(static_cast<size_t>(opt.games));
-    SolverConfig greedy;
+    const int cohorts = (opt.games + opt.batch_games - 1) / opt.batch_games;
+    const int threads = std::max(1, std::min(opt.game_threads, cohorts));
+    std::vector<CompletedGame> completed(static_cast<size_t>(opt.games));
 
-    for (int cohort_begin = 0; cohort_begin < opt.games;
-         cohort_begin += opt.batch_games) {
-        const int cohort_size = std::min(opt.batch_games, opt.games - cohort_begin);
+    std::atomic<int> next_cohort{0};
+    std::atomic<int> games_done{0};
+    std::atomic<bool> failed{false};
+    std::mutex report_mutex;
+    std::exception_ptr worker_error;
+
+    auto worker = [&]() {
+        SolverConfig greedy;
+        // Grown on demand rather than sized for kMaxAfterstateRequests per
+        // game: the worst case is 512 rows per game but the typical turn emits
+        // a few dozen, so the fixed allocation was ~260 MB per worker of which
+        // ~6% was ever touched.
+        std::vector<float> pooled;
+        std::vector<int> offsets(static_cast<size_t>(opt.batch_games));
+        std::vector<int> rows(static_cast<size_t>(opt.batch_games));
+        std::vector<int> placing(static_cast<size_t>(opt.batch_games));
+        std::vector<double> values;
         std::vector<std::unique_ptr<GameSlot>> slots;
-        slots.reserve(static_cast<size_t>(cohort_size));
-        for (int i = 0; i < cohort_size; ++i) {
-            const size_t local_index = static_cast<size_t>(cohort_begin + i);
-            const uint64_t game_id = global_game_id(opt.batch_id, local_index);
-            auto slot = std::make_unique<GameSlot>(
-                game_id, local_index, game_rng_seed(opt.seed, game_id));
-            init_game<Yams1v1>(slot->state, slot->ctx, slot->rng);
-            slot->afterstates.reserve(Yams1v1::kTotalCells);
-            slots.push_back(std::move(slot));
-        }
 
-        std::vector<float> pooled(
-            static_cast<size_t>(cohort_size) * kMaxAfterstateRequests *
-            Yams1v1::kTensorSize);
-        std::vector<int> offsets(static_cast<size_t>(cohort_size));
-        std::vector<int> rows(static_cast<size_t>(cohort_size));
-        std::vector<int> placing(static_cast<size_t>(cohort_size));
+        try {
+            for (int cohort = next_cohort.fetch_add(1);
+                 cohort < cohorts && !failed.load();
+                 cohort = next_cohort.fetch_add(1)) {
+                const int cohort_begin = cohort * opt.batch_games;
+                const int cohort_size =
+                    std::min(opt.batch_games, opt.games - cohort_begin);
 
-        while (true) {
-            int total_rows = 0;
-            int active = 0;
-            for (int i = 0; i < cohort_size; ++i) {
-                GameSlot& slot = *slots[static_cast<size_t>(i)];
-                if (is_terminal<Yams1v1>(slot.state.board)) {
-                    rows[static_cast<size_t>(i)] = 0;
-                    continue;
+                slots.clear();
+                slots.reserve(static_cast<size_t>(cohort_size));
+                for (int i = 0; i < cohort_size; ++i) {
+                    const size_t local_index = static_cast<size_t>(cohort_begin + i);
+                    const uint64_t game_id = global_game_id(opt.batch_id, local_index);
+                    auto slot = std::make_unique<GameSlot>(
+                        game_id, local_index, game_rng_seed(opt.seed, game_id));
+                    init_game<Yams1v1>(slot->state, slot->ctx, slot->rng);
+                    slot->afterstates.reserve(Yams1v1::kTotalCells);
+                    slots.push_back(std::move(slot));
                 }
-                ++active;
-                offsets[static_cast<size_t>(i)] = total_rows;
-                placing[static_cast<size_t>(i)] = slot.state.board.current_player;
-                const int count = versioned_turn_prepare<Yams1v1>(
-                    slot.state, slot.ctx, tables, slot.buffers,
-                    pooled.data() + static_cast<size_t>(total_rows) *
-                                        Yams1v1::kTensorSize);
-                rows[static_cast<size_t>(i)] = count;
-                total_rows += count;
-            }
-            if (active == 0) break;
 
-            std::vector<double> values;
-            run_model(model, device, pooled.data(), total_rows,
-                      model.config().input_size, values);
-            for (int i = 0; i < cohort_size; ++i) {
-                GameSlot& slot = *slots[static_cast<size_t>(i)];
-                if (is_terminal<Yams1v1>(slot.state.board)) continue;
-                const int count = rows[static_cast<size_t>(i)];
-                const int offset = offsets[static_cast<size_t>(i)];
-                for (int j = 0; j < count; ++j) {
-                    slot.buffers.evs[j] = values[static_cast<size_t>(offset + j)];
+                while (true) {
+                    int total_rows = 0;
+                    int active = 0;
+                    for (int i = 0; i < cohort_size; ++i) {
+                        GameSlot& slot = *slots[static_cast<size_t>(i)];
+                        if (is_terminal<Yams1v1>(slot.state.board)) {
+                            rows[static_cast<size_t>(i)] = 0;
+                            continue;
+                        }
+                        ++active;
+                        offsets[static_cast<size_t>(i)] = total_rows;
+                        placing[static_cast<size_t>(i)] = slot.state.board.current_player;
+                        // Reserve the worst case for this one game before the
+                        // call, so the pointer handed to it stays valid.
+                        const size_t needed =
+                            static_cast<size_t>(total_rows + kMaxAfterstateRequests) *
+                            Yams1v1::kTensorSize;
+                        if (pooled.size() < needed) pooled.resize(needed);
+                        const int count = versioned_turn_prepare<Yams1v1>(
+                            slot.state, slot.ctx, tables, slot.buffers,
+                            pooled.data() + static_cast<size_t>(total_rows) *
+                                                Yams1v1::kTensorSize);
+                        rows[static_cast<size_t>(i)] = count;
+                        total_rows += count;
+                    }
+                    if (active == 0) break;
+
+                    run_model(model, device, pooled.data(), total_rows,
+                              model.config().input_size, values);
+                    for (int i = 0; i < cohort_size; ++i) {
+                        GameSlot& slot = *slots[static_cast<size_t>(i)];
+                        if (is_terminal<Yams1v1>(slot.state.board)) continue;
+                        const int count = rows[static_cast<size_t>(i)];
+                        const int offset = offsets[static_cast<size_t>(i)];
+                        for (int j = 0; j < count; ++j) {
+                            slot.buffers.evs[j] =
+                                values[static_cast<size_t>(offset + j)];
+                        }
+                        versioned_turn_finish<Yams1v1>(slot.state, slot.ctx, tables,
+                                                        slot.buffers, greedy, slot.rng);
+                        const uint16_t horizon = static_cast<uint16_t>(
+                            Yams1v1::kTotalCells - slot.state.board.cells_filled);
+                        slot.afterstates.push_back(
+                            {slot.state.board,
+                             static_cast<int8_t>(placing[static_cast<size_t>(i)]),
+                             horizon,
+                             root_id(slot.game_id, horizon)});
+                    }
                 }
-                versioned_turn_finish<Yams1v1>(slot.state, slot.ctx, tables,
-                                                slot.buffers, greedy, slot.rng);
-                const uint16_t horizon = static_cast<uint16_t>(
-                    Yams1v1::kTotalCells - slot.state.board.cells_filled);
-                slot.afterstates.push_back(
-                    {slot.state.board,
-                     static_cast<int8_t>(placing[static_cast<size_t>(i)]),
-                     horizon,
-                     root_id(slot.game_id, horizon)});
-            }
-        }
 
-        for (auto& slot : slots) {
-            if (slot->afterstates.size() !=
-                static_cast<size_t>(Yams1v1::kTotalCells)) {
-                throw std::runtime_error("generated game did not contain 156 placements");
+                for (auto& slot : slots) {
+                    if (slot->afterstates.size() !=
+                        static_cast<size_t>(Yams1v1::kTotalCells)) {
+                        throw std::runtime_error(
+                            "generated game did not contain 156 placements");
+                    }
+                    CompletedGame game;
+                    game.game_id = slot->game_id;
+                    game.local_index = slot->local_index;
+                    game.split = split_for_game(opt.split_seed, slot->game_id);
+                    game.afterstates = std::move(slot->afterstates);
+                    completed[game.local_index] = std::move(game);
+                }
+                const int done = games_done.fetch_add(cohort_size) + cohort_size;
+                std::lock_guard<std::mutex> guard(report_mutex);
+                std::cout << "Generated " << done << "/" << opt.games
+                          << " representative games\r" << std::flush;
             }
-            CompletedGame game;
-            game.game_id = slot->game_id;
-            game.local_index = slot->local_index;
-            game.split = split_for_game(opt.split_seed, slot->game_id);
-            game.afterstates = std::move(slot->afterstates);
-            completed.push_back(std::move(game));
+        } catch (...) {
+            std::lock_guard<std::mutex> guard(report_mutex);
+            if (!worker_error) worker_error = std::current_exception();
+            failed.store(true);
         }
-        std::cout << "Generated " << std::min(opt.games, cohort_begin + cohort_size)
-                  << "/" << opt.games << " representative games\r" << std::flush;
+    };
+
+    if (threads == 1) {
+        worker();
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(static_cast<size_t>(threads));
+        for (int t = 0; t < threads; ++t) pool.emplace_back(worker);
+        for (std::thread& thread : pool) thread.join();
     }
+    if (worker_error) std::rethrow_exception(worker_error);
     std::cout << "\n";
     return completed;
 }
@@ -930,6 +991,7 @@ int main(int argc, char** argv) {
             {"batch_games", opt.batch_games},
             {"inference_batch", opt.inference_batch},
             {"solver_threads", opt.solver_threads},
+            {"game_threads", opt.game_threads},
             {"preservation_per_game", opt.preservation_per_game},
             {"tensor_check_roots", opt.tensor_check_roots},
             {"game_generation_seed", opt.seed},
@@ -1174,6 +1236,7 @@ int main(int argc, char** argv) {
             {"batch_games", opt.batch_games},
             {"inference_batch", opt.inference_batch},
             {"solver_threads", opt.solver_threads},
+            {"game_threads", opt.game_threads},
             {"preservation_per_game", opt.preservation_per_game},
             {"tensor_check_roots", opt.tensor_check_roots},
             {"device", device.is_cuda() ? "cuda" : "cpu"},

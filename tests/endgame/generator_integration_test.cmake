@@ -156,6 +156,36 @@ foreach(BATCH IN ITEMS 0 1)
     endif()
 endforeach()
 
+# Thread count must not reach the output: a game's dice come from an RNG seeded
+# off its global game_id, and cohorts are written by index rather than appended.
+execute_process(
+    COMMAND "${GEN}"
+        --checkpoint "${CHECKPOINT}"
+        --baseline-config "${CONFIG}"
+        --benchmark-report "${BENCHMARK_REPORT}"
+        --lucky-yams
+        --games 32
+        --max-horizon 1
+        --preservation-per-game 2
+        --batch-games 16
+        --inference-batch 64
+        --solver-threads 2
+        --game-threads 1
+        --tensor-check-roots 8
+        --seed 20260805
+        --batch-id 0
+        --pool-out "${WORK}/pool_0_serial"
+    RESULT_VARIABLE SERIAL_RESULT
+)
+if(NOT SERIAL_RESULT EQUAL 0)
+    message(FATAL_ERROR "serial pool batch failed: ${SERIAL_RESULT}")
+endif()
+file(SHA256 "${WORK}/pool_0/pool_000.exactdb" POOL_PARALLEL_HASH)
+file(SHA256 "${WORK}/pool_0_serial/pool_000.exactdb" POOL_SERIAL_HASH)
+if(NOT POOL_PARALLEL_HASH STREQUAL POOL_SERIAL_HASH)
+    message(FATAL_ERROR "pool contents depend on --game-threads")
+endif()
+
 file(READ "${WORK}/pool_0/pool_manifest.json" POOL0_MANIFEST)
 file(READ "${WORK}/pool_1/pool_manifest.json" POOL1_MANIFEST)
 string(JSON POOL0_HASH GET "${POOL0_MANIFEST}" pool record_hash)

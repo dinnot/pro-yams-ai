@@ -130,6 +130,13 @@ Cheaper first: 24 solver threads rather than 20 (~20%), and AVX-512 on the V0/V1
 (plausibly 2–4×, no precision change). Revisit the GPU only if §4.1–4.3 conclude that
 frontier depth is the limiting factor.
 
+**Game generation is now parallel** (`--game-threads`, defaults to `--solver-threads`). It
+was single-threaded inside each cohort while the GPU idled between forwards, and
+`generate_tensor_batch` is ~81% of self-play CPU. Measured 2.84× at 6 threads on a
+contended machine; output is bit-identical at any thread count, which the integration test
+pins. This matters most for §4.4's `K=3` augmentation, where solving is nearly free and
+generation is the entire cost — 300k games goes from ~3.5h to well under an hour.
+
 ---
 
 ## 5. Measurement discipline
