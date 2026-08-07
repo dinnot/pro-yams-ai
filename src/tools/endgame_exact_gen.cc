@@ -58,6 +58,8 @@ struct Options {
     std::string benchmark_report;
     std::string experiment_spec;
     std::string out;
+    std::string pool_out;
+    uint32_t batch_id = 0;
     int games = 32;
     int min_horizon = 1;
     int max_horizon = 2;
@@ -83,15 +85,17 @@ struct ActualAfterstate {
 
 struct CompletedGame {
     uint64_t game_id = 0;
+    size_t local_index = 0;
     CorpusSplit split = CorpusSplit::kTrain;
     std::vector<ActualAfterstate> afterstates;
 };
 
 struct GameSlot {
-    explicit GameSlot(uint64_t game_id_value, uint64_t seed_value)
-        : game_id(game_id_value), rng(seed_value) {}
+    GameSlot(uint64_t game_id_value, size_t local_index_value, uint64_t seed_value)
+        : game_id(game_id_value), local_index(local_index_value), rng(seed_value) {}
 
     uint64_t game_id;
+    size_t local_index;
     RNG rng;
     GameState state{};
     GameContext ctx{};
@@ -110,21 +114,61 @@ struct ExactTaskResult {
     size_t immediate_count = 0;
 };
 
+// ---------------------------------------------------------------------------
+// Batch identity.
+//
+// Pool batches are generated independently and merged later, so a game's id
+// must be unique across batches: split_for_game, root_id and every dedup
+// provenance field derive from it. The low 32 bits index the game within its
+// batch, the high 32 bits name the batch.
+// ---------------------------------------------------------------------------
+constexpr uint64_t kMaxGamesPerBatch = UINT64_C(1) << 32;
+
+// Seed-derivation scheme. Scheme 1 was `generation_seed + game_id`, under which
+// two batches seeded 1000 and 1001 replayed all but one of the same games — a
+// non-issue for a single run, fatal once batches are merged. Recorded in every
+// manifest so a scheme-1 pool can never be merged with a scheme-2 one.
+inline constexpr int kGameSeedScheme = 2;
+
+inline uint64_t global_game_id(uint32_t batch_id, size_t local_index) {
+    return (static_cast<uint64_t>(batch_id) << 32) |
+           static_cast<uint64_t>(local_index);
+}
+
+inline size_t local_index_of(uint64_t game_id) {
+    return static_cast<size_t>(game_id & 0xffffffffULL);
+}
+
+inline uint64_t game_rng_seed(uint64_t generation_seed, uint64_t game_id) {
+    uint64_t x = generation_seed ^ (game_id + UINT64_C(0x9e3779b97f4a7c15));
+    x ^= x >> 30;
+    x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94d049bb133111eb);
+    x ^= x >> 31;
+    return x;
+}
+
 void usage() {
     std::cout
         << "endgame_exact_gen — representative exact-tail corpus generator\n\n"
         << "Required:\n"
         << "  --checkpoint STEM          frozen baseline checkpoint stem\n"
-        << "  --out DIR                  new corpus output directory\n\n"
+        << "  --out DIR | --pool-out DIR one-shot corpus, or an additive raw pool batch\n\n"
+        << "Pool mode (--pool-out) writes every solved record unfiltered, for later merging\n"
+        << "and shaping by endgame_corpus_prep. Solving is the slow, additive half; the\n"
+        << "shell filters, dedup, balancing and split live in prep and cost seconds.\n\n"
         << "Options:\n"
+        << "  --batch-id N               pool batch identity, default 0; MUST be unique per\n"
+        << "                             batch or merged games collide (see --pool-out)\n"
         << "  --baseline-config PATH     default checkpoint-dir/config.yaml\n"
         << "  --benchmark-report PATH    required benchmark JSON used to select K\n"
-        << "  --experiment-spec PATH     required preflight JSON freezing trainer arguments\n"
+        << "  --experiment-spec PATH     required in --out mode; prep owns it in pool mode\n"
         << "  --games N                  default 32\n"
-        << "  --min-horizon N            shallowest shell to emit, default 1 (skips terminal D_0)\n"
+        << "  --min-horizon N            --out only: shallowest shell, default 1 (skips D_0)\n"
         << "  --max-horizon K            default 2\n"
-        << "  --undecided-fraction X     per-shell undecided target, default 0.85 (0 disables)\n"
-        << "  --keep-duplicates          keep repeated positions (strict corpus for child closure)\n"
+        << "  --undecided-fraction X     --out only: per-shell undecided target, default 0.85\n"
+        << "  --keep-duplicates          --out only: keep repeated positions\n"
         << "  --preservation-per-game N  default 32\n"
         << "  --batch-games N            concurrent game cohort, default 32\n"
         << "  --inference-batch N        preservation inference chunk, default 8192\n"
@@ -137,6 +181,8 @@ void usage() {
 
 Options parse_options(int argc, char** argv) {
     Options opt;
+    bool saw_min_horizon = false;
+    bool saw_undecided_fraction = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         auto next = [&](const char* name) -> std::string {
@@ -148,10 +194,24 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--benchmark-report") opt.benchmark_report = next("--benchmark-report");
         else if (arg == "--experiment-spec") opt.experiment_spec = next("--experiment-spec");
         else if (arg == "--out") opt.out = next("--out");
+        else if (arg == "--pool-out") opt.pool_out = next("--pool-out");
+        else if (arg == "--batch-id") {
+            const unsigned long long value = std::stoull(next("--batch-id"));
+            if (value > 0xffffffffULL) {
+                throw std::runtime_error("--batch-id must fit in 32 bits");
+            }
+            opt.batch_id = static_cast<uint32_t>(value);
+        }
         else if (arg == "--games") opt.games = std::stoi(next("--games"));
-        else if (arg == "--min-horizon") opt.min_horizon = std::stoi(next("--min-horizon"));
+        else if (arg == "--min-horizon") {
+            opt.min_horizon = std::stoi(next("--min-horizon"));
+            saw_min_horizon = true;
+        }
         else if (arg == "--max-horizon") opt.max_horizon = std::stoi(next("--max-horizon"));
-        else if (arg == "--undecided-fraction") opt.undecided_fraction = std::stod(next("--undecided-fraction"));
+        else if (arg == "--undecided-fraction") {
+            opt.undecided_fraction = std::stod(next("--undecided-fraction"));
+            saw_undecided_fraction = true;
+        }
         else if (arg == "--keep-duplicates") opt.deduplicate = false;
         else if (arg == "--preservation-per-game") opt.preservation_per_game = std::stoi(next("--preservation-per-game"));
         else if (arg == "--batch-games") opt.batch_games = std::stoi(next("--batch-games"));
@@ -171,11 +231,35 @@ Options parse_options(int argc, char** argv) {
         else throw std::runtime_error("unknown argument: " + arg);
     }
     opt.checkpoint = endgame_tool::normalize_checkpoint_stem(opt.checkpoint);
-    if (opt.checkpoint.empty() || opt.out.empty() || opt.benchmark_report.empty() ||
-        opt.experiment_spec.empty() ||
-        !opt.rule_choice_set) {
+    if (!opt.out.empty() && !opt.pool_out.empty()) {
+        throw std::runtime_error("--out and --pool-out are mutually exclusive");
+    }
+    if (opt.checkpoint.empty() || (opt.out.empty() && opt.pool_out.empty()) ||
+        opt.benchmark_report.empty() || !opt.rule_choice_set) {
         throw std::runtime_error(
-            "--checkpoint, --benchmark-report, --experiment-spec, --out, and an explicit Lucky Yams ruleset are required");
+            "--checkpoint, --benchmark-report, --out or --pool-out, and an explicit "
+            "Lucky Yams ruleset are required");
+    }
+    if (opt.pool_out.empty()) {
+        if (opt.experiment_spec.empty()) {
+            throw std::runtime_error("--experiment-spec is required in --out mode");
+        }
+    } else {
+        // A pool is raw and reusable, so anything that shapes a corpus is a
+        // prep argument. Accepting them here would bake a choice into 92
+        // core-hours of solving for no reason.
+        if (!opt.experiment_spec.empty() || saw_min_horizon ||
+            saw_undecided_fraction || !opt.deduplicate) {
+            throw std::runtime_error(
+                "--experiment-spec, --min-horizon, --undecided-fraction and "
+                "--keep-duplicates belong to endgame_corpus_prep, not to --pool-out");
+        }
+        opt.min_horizon = 0;
+        opt.undecided_fraction = 0.0;
+        opt.deduplicate = false;
+        if (static_cast<uint64_t>(opt.games) > kMaxGamesPerBatch) {
+            throw std::runtime_error("--games exceeds the per-batch id space");
+        }
     }
     if (opt.games <= 0 || opt.max_horizon <= 0 ||
         opt.min_horizon < 0 || opt.min_horizon > opt.max_horizon ||
@@ -252,8 +336,10 @@ std::vector<CompletedGame> generate_games(const Options& opt, ProYamsNet& model,
         std::vector<std::unique_ptr<GameSlot>> slots;
         slots.reserve(static_cast<size_t>(cohort_size));
         for (int i = 0; i < cohort_size; ++i) {
-            const uint64_t game_id = static_cast<uint64_t>(cohort_begin + i);
-            auto slot = std::make_unique<GameSlot>(game_id, opt.seed + game_id);
+            const size_t local_index = static_cast<size_t>(cohort_begin + i);
+            const uint64_t game_id = global_game_id(opt.batch_id, local_index);
+            auto slot = std::make_unique<GameSlot>(
+                game_id, local_index, game_rng_seed(opt.seed, game_id));
             init_game<Yams1v1>(slot->state, slot->ctx, slot->rng);
             slot->afterstates.reserve(Yams1v1::kTotalCells);
             slots.push_back(std::move(slot));
@@ -317,6 +403,7 @@ std::vector<CompletedGame> generate_games(const Options& opt, ProYamsNet& model,
             }
             CompletedGame game;
             game.game_id = slot->game_id;
+            game.local_index = slot->local_index;
             game.split = split_for_game(opt.split_seed, slot->game_id);
             game.afterstates = std::move(slot->afterstates);
             completed.push_back(std::move(game));
@@ -743,11 +830,15 @@ int main(int argc, char** argv) {
     try {
         const Options opt = parse_options(argc, argv);
         require_full_dp_tables();
-        const Json experiment_spec = validate_experiment_spec(opt);
+        const bool pool_mode = !opt.pool_out.empty();
+        const Json experiment_spec =
+            pool_mode ? Json::object() : validate_experiment_spec(opt);
         const std::string experiment_spec_hash =
-            endgame_tool::file_hash(opt.experiment_spec);
+            pool_mode ? std::string{}
+                      : endgame_tool::file_hash(opt.experiment_spec);
         const Json source_git = endgame_tool::git_identity();
-        require_new_output_dir(opt.out);
+        const std::filesystem::path output_dir(pool_mode ? opt.pool_out : opt.out);
+        require_new_output_dir(output_dir);
 
         const std::string checkpoint_hash =
             endgame_tool::file_hash(opt.checkpoint + ".model");
@@ -784,14 +875,17 @@ int main(int argc, char** argv) {
         rules.yams_first_roll_bonus = opt.lucky_yams;
         set_game_rules(rules);
 
-        const std::filesystem::path out(opt.out);
+        const std::filesystem::path out = output_dir;
         const std::filesystem::path preflight_path =
             out / "preflight_manifest.json";
+        const std::string experiment_id =
+            pool_mode ? ("pool-batch-" + std::to_string(opt.batch_id))
+                      : experiment_spec.at("experiment_id").get<std::string>();
         Json preflight;
         preflight["schema_version"] = endgame_tool::kManifestSchemaVersion;
-        preflight["tool"] = "endgame_exact_gen_preflight";
-        preflight["experiment_id"] =
-            experiment_spec.at("experiment_id").get<std::string>();
+        preflight["tool"] = pool_mode ? "endgame_exact_gen_pool_preflight"
+                                      : "endgame_exact_gen_preflight";
+        preflight["experiment_id"] = experiment_id;
         preflight["git"] = source_git;
         preflight["game_variant"] = 1;
         preflight["baseline"] = Json{
@@ -801,6 +895,7 @@ int main(int argc, char** argv) {
             {"config_path", std::filesystem::absolute(opt.baseline_config).string()},
             {"config_hash", Json{{"algorithm", "fnv1a64"},
                                   {"value", baseline_config_hash}}},
+            {"game_variant", checkpoint_cfg.game_variant},
             {"tensor_version", checkpoint_cfg.tensor_version},
             {"input_width", checkpoint_cfg.input_size},
             {"architecture", checkpoint_cfg.architecture},
@@ -820,7 +915,8 @@ int main(int argc, char** argv) {
                                     {"max_exact_horizon", opt.max_horizon},
                                     {"undecided_fraction_target",
                                      opt.undecided_fraction},
-                                    {"deduplicated", opt.deduplicate}};
+                                    {"deduplicated", opt.deduplicate},
+                                    {"raw_pool", pool_mode}};
         preflight["generator"] = Json{
             {"games", opt.games},
             {"batch_games", opt.batch_games},
@@ -830,16 +926,20 @@ int main(int argc, char** argv) {
             {"tensor_check_roots", opt.tensor_check_roots},
             {"game_generation_seed", opt.seed},
             {"split_seed", opt.split_seed},
+            {"batch_id", opt.batch_id},
+            {"game_seed_scheme", kGameSeedScheme},
             {"device", device.is_cuda() ? "cuda" : "cpu"},
             {"libtorch_version", TORCH_VERSION},
             {"torch_intraop_threads", torch::get_num_threads()},
             {"torch_interop_threads", torch::get_num_interop_threads()}};
-        preflight["planned_training"] = experiment_spec.at("training");
-        preflight["experiment_spec"] = Json{
-            {"path", std::filesystem::absolute(opt.experiment_spec).string()},
-            {"hash", Json{{"algorithm", "fnv1a64"},
-                           {"value", experiment_spec_hash}}},
-            {"raw", experiment_spec}};
+        if (!pool_mode) {
+            preflight["planned_training"] = experiment_spec.at("training");
+            preflight["experiment_spec"] = Json{
+                {"path", std::filesystem::absolute(opt.experiment_spec).string()},
+                {"hash", Json{{"algorithm", "fnv1a64"},
+                               {"value", experiment_spec_hash}}},
+                {"raw", experiment_spec}};
+        }
         endgame_tool::write_json_atomic(preflight_path, preflight);
         const std::string preflight_hash =
             endgame_tool::file_hash(preflight_path);
@@ -860,19 +960,104 @@ int main(int argc, char** argv) {
         for (ExactTaskResult& result : exact) {
             if (result.records.empty()) continue;
             const uint64_t game_id = result.records.front().origin_game_id;
-            auto& target = records_by_game.at(static_cast<size_t>(game_id));
+            auto& target = records_by_game.at(local_index_of(game_id));
             target.insert(target.end(),
                           std::make_move_iterator(result.records.begin()),
                           std::make_move_iterator(result.records.end()));
         }
         for (CorpusRecord& record : preservation) {
-            records_by_game.at(static_cast<size_t>(record.origin_game_id))
+            records_by_game.at(local_index_of(record.origin_game_id))
                 .push_back(std::move(record));
         }
 
         CorpusShardMetadata metadata;
         metadata.lucky_yams = opt.lucky_yams;
         metadata.max_exact_horizon = static_cast<uint16_t>(opt.max_horizon);
+
+        ExactSolveStats solve_totals{};
+        uint64_t solve_immediate_records = 0;
+        for (const ExactTaskResult& result : exact) {
+            solve_totals.live_nodes += result.stats.live_nodes;
+            solve_totals.request_afterstates += result.stats.request_afterstates;
+            solve_totals.terminal_nodes += result.stats.terminal_nodes;
+            solve_totals.elapsed_seconds += result.stats.elapsed_seconds;
+            solve_immediate_records += result.immediate_count;
+        }
+
+        if (pool_mode) {
+            // A pool keeps every record exactly as solved: both splits, every
+            // shell down to D_0, decided and undecided alike, duplicates
+            // intact. Shaping it is prep's job and costs seconds; re-solving
+            // it costs core-hours.
+            std::vector<CorpusRecord> pool_records;
+            for (auto& game_records : records_by_game) {
+                pool_records.insert(pool_records.end(),
+                                    std::make_move_iterator(game_records.begin()),
+                                    std::make_move_iterator(game_records.end()));
+            }
+            if (pool_records.empty()) {
+                throw std::runtime_error("pool batch produced no records");
+            }
+            sort_records(pool_records);
+            const std::filesystem::path pool_path = out / "pool_000.exactdb";
+            endgame::write_corpus_shard(pool_path.string(), metadata, pool_records);
+            const double pool_wall_seconds = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - started).count();
+
+            if (endgame_tool::file_hash(opt.checkpoint + ".model") != checkpoint_hash ||
+                endgame_tool::file_hash(opt.baseline_config) != baseline_config_hash) {
+                throw std::runtime_error(
+                    "baseline checkpoint or YAML changed during pool generation");
+            }
+            Json pool_manifest;
+            pool_manifest["schema_version"] = endgame_tool::kManifestSchemaVersion;
+            pool_manifest["tool"] = "endgame_exact_gen_pool";
+            pool_manifest["pool_schema_version"] = endgame_tool::kPoolSchemaVersion;
+            pool_manifest["experiment_id"] = experiment_id;
+            pool_manifest["git"] = source_git;
+            pool_manifest["game_variant"] = 1;
+            pool_manifest["baseline"] = preflight.at("baseline");
+            pool_manifest["rules"] = preflight.at("rules");
+            pool_manifest["benchmark"] = preflight.at("benchmark");
+            pool_manifest["seeds"] = Json{{"game_generation", opt.seed},
+                                           {"split", opt.split_seed}};
+            pool_manifest["batch"] = Json{
+                {"batch_id", opt.batch_id},
+                {"games", opt.games},
+                {"first_game_id", global_game_id(opt.batch_id, 0)},
+                {"game_seed_scheme", kGameSeedScheme},
+                {"max_exact_horizon", opt.max_horizon},
+                {"preservation_per_game", opt.preservation_per_game}};
+            pool_manifest["generator"] = preflight.at("generator");
+            pool_manifest["generator"]["wall_seconds"] = pool_wall_seconds;
+            pool_manifest["pool"] = Json{
+                {"schema_version", endgame::kCorpusSchemaVersion},
+                {"hash_algorithm", "fnv1a64"},
+                {"shards", Json::array({Json{
+                     {"path", pool_path.filename().string()},
+                     {"records", pool_records.size()},
+                     {"bytes", std::filesystem::file_size(pool_path)},
+                     {"hash", endgame_tool::file_hash(pool_path)}}})},
+                {"counts", count_records(pool_records, opt.max_horizon)},
+                {"exact_targets", exact_target_summary(pool_records)},
+                {"decided_by_horizon", decided_summary(pool_records)},
+                {"record_hash", endgame_tool::hex_u64(
+                     endgame::corpus_records_hash(pool_records, metadata))}};
+            pool_manifest["solver"] = Json{
+                {"maximum_live_depth", opt.max_horizon},
+                {"roots_solved", exact.size()},
+                {"immediate_request_records", solve_immediate_records},
+                {"live_nodes", solve_totals.live_nodes},
+                {"request_afterstates", solve_totals.request_afterstates},
+                {"terminal_nodes", solve_totals.terminal_nodes},
+                {"summed_worker_seconds", solve_totals.elapsed_seconds}};
+            endgame_tool::write_json_atomic(out / "pool_manifest.json", pool_manifest);
+            std::cout << "Wrote pool batch " << opt.batch_id << " with "
+                      << pool_records.size() << " raw records to " << out << "\n"
+                      << "Shape it with endgame_corpus_prep --pool " << out << "\n";
+            return 0;
+        }
+
         std::unordered_set<uint64_t> train_keys;
         for (size_t i = 0; i < games.size(); ++i) {
             if (games[i].split != CorpusSplit::kTrain) continue;
@@ -936,15 +1121,8 @@ int main(int argc, char** argv) {
         endgame::write_corpus_shard(train_path.string(), metadata, train_records);
         endgame::write_corpus_shard(valid_path.string(), metadata, validation_records);
 
-        ExactSolveStats totals{};
-        uint64_t immediate_records = 0;
-        for (const ExactTaskResult& result : exact) {
-            totals.live_nodes += result.stats.live_nodes;
-            totals.request_afterstates += result.stats.request_afterstates;
-            totals.terminal_nodes += result.stats.terminal_nodes;
-            totals.elapsed_seconds += result.stats.elapsed_seconds;
-            immediate_records += result.immediate_count;
-        }
+        const ExactSolveStats& totals = solve_totals;
+        const uint64_t immediate_records = solve_immediate_records;
         const double wall_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - started).count();
 
@@ -979,7 +1157,9 @@ int main(int argc, char** argv) {
                                   {"scoring_format_version",
                                    endgame::kScoringFormatVersion}};
         manifest["seeds"] = Json{{"game_generation", opt.seed},
-                                  {"split", opt.split_seed}};
+                                  {"split", opt.split_seed},
+                                  {"batch_id", opt.batch_id},
+                                  {"game_seed_scheme", kGameSeedScheme}};
         manifest["generator"] = Json{
             {"games", opt.games},
             {"batch_games", opt.batch_games},

@@ -403,23 +403,170 @@ newest share. Beyond that:
   (30.3 GB of 45 GB free); 256k needs a streaming loader.
 - `pres:new` below ~1 may be actively wrong — preservation is what stops the fine-tune damaging
   the 96% of the game the corpus does not cover.
-- We do not yet know whether the pilot is data-limited. §7.5 detects it for free.
+- ~~We do not yet know whether the pilot is data-limited.~~ It is, in `D_1`/`D_2`/`D_7` only —
+  see §11.4. More `K=7` games is the wrong instrument for that; see open item 1.
 
 ---
 
 ## 9. Open items
 
-1. **Decide after the first training run** whether 128k games is warranted (§7.5).
+1. **Feed the starved shells.** §11.4 shows `D_1` (7.6×) and `D_7` (2.8×) overfitting badly while
+   `D_6` does not (1.11×). A shallow `K=2` pool over many games costs self-play time only —
+   depth-2 solves are free next to the depth-7 ones that dominate the 92 core-hours — and is much
+   better targeted than a blanket 128k-game `K=7` regeneration, 78% of which lands on shells that
+   are not data-limited.
 2. **Frontier coverage.** `D_7` is on-policy-only at 0.65 records/game. Harvesting depth-8
    parents would give it dense request groups like every other shell — doc 18 §3's "one
-   additional solve shell", ~7h at 32k games. Better value than more games *if* the frontier
-   turns out to matter.
+   additional solve shell", ~7h at 32k games. This is the fix for `D_7`; more games is not.
 3. **Subtree emission.** Root `h`'s entire search is a subtree of root `h+1`'s, so ~7% of solve
    time is redundant. Recovering it needs subtree emission, still a doc-18 §7.4 non-goal.
-4. **Spec/corpus coupling** (§7.4) — trainer-only arguments should not force regeneration.
-5. **Commit the branch.** All endgame work is uncommitted; manifests record `dirty: true`.
+4. ~~**Spec/corpus coupling**~~ — **done**, §12. Prep owns every shaping argument now.
+5. ~~**Commit the branch.**~~ — done, §7.3.
 6. **Doc 19 is untouched** and still assumes dense complete groups. Any closure run must
-   regenerate with `--undecided-fraction 0 --keep-duplicates`.
+   prep with `--undecided-fraction 0 --keep-duplicates`; the pool already keeps everything.
+7. **Guard the decided half.** §11.3 — the fine-tune regressed decided-position accuracy 2.2×
+   and nothing in the training loop was watching. Preservation covers horizon > K only.
+8. **Lower the learning rate.** Every stage's best checkpoint lands at step 500–2000 of 4000.
+   Now cheap to test: re-prep costs seconds (§12).
+
+---
+
+## 11. Results of the first training run — 2026-08-07
+
+Trained from `artifacts/endgame_pilot/sp10_500k_k7_64k`, 28,000 steps in 136 seconds
+(15.4 GiB of tensors materialised in 3.7s). Output in
+`checkpoints/endgame_pilot/sp10_500k_k7_64k/`; baseline verified unchanged.
+
+### 11.1 Read BCE against its floor, or you will misread everything
+
+The exact targets are perfect-play win *probabilities*, so cross-entropy carries an irreducible
+`E[H(y)]` that a model outputting exactly `V*` would still pay:
+`BCE(p,y) = H(y) + KL(y‖p)`. Measured over the validation shard:
+
+```text
+shell   n        mean y   H(y) floor   y<0.02   y>0.98   0.2<y<0.8
+ D_1    3,732     0.862      0.2047     6.5%    24.9%      6.6%
+ D_2   13,950     0.510      0.1987    14.2%    15.7%      5.9%
+ D_4   36,981     0.523      0.2046    19.0%    23.3%     13.7%
+ D_6   66,075     0.524      0.2091    21.7%    25.3%     16.2%
+ D_7    4,168     0.522      0.2102    22.2%    26.2%     16.6%
+ ALL  189,389     0.550      0.2070
+```
+
+**~89% of the reported BCE is that constant.** The zero-floor views are KL (BCE minus the floor)
+and MAE. Note this also refutes doc 18's "undecided tail positions are genuine coin-flips":
+an 85%-undecided pool cannot score 0.23 BCE if its targets sit near 0.5 — the floor would be
+0.59. "Undecided" means the *bound* could not prove a winner, not that the position is close.
+
+### 11.2 What the fine-tune actually did
+
+```text
+      floor  |  sp10    h7best  |  excess: sp10   h7best  | closed
+ D_1  0.2047 | 0.2520   0.2258  |       0.0473   0.0211   |  55%
+ D_2  0.1987 | 0.2395   0.2281  |       0.0408   0.0294   |  28%
+ D_4  0.2046 | 0.2315   0.2263  |       0.0269   0.0217   |  20%
+ D_6  0.2091 | 0.2296   0.2253  |       0.0205   0.0162   |  21%
+ D_7  0.2102 | 0.2283   0.2237  |       0.0181   0.0135   |  25%
+```
+
+Preservation p95 peaked at 0.0246 against the 0.20 budget and was never the binding constraint;
+`acceptance_ambiguous` false in all seven stages; repeat caps held at exactly 100.
+
+### 11.3 Tournament: no change — and the probe says why
+
+`logs/tournaments/endgame_pilot_smoke_5k.json`: **49.27%**, CI [47.9, 50.7] over 5,000 games.
+Not a collapse, not a win. `endgame_decided_probe`, 500 fresh games each, exact to horizon 7:
+
+```text
+                    sp10-500k   h7_best   h7_final
+undecided  MAE         0.0491    0.0425    0.0394
+           BCE         0.2743    0.2751    0.2514
+decided    MAE         0.0029    0.0063    0.0049
+           err>0.10    5         17        14
+```
+
+**The fine-tune bought undecided accuracy by selling decided accuracy** — `D_1` decided MAE
+0.0039 → 0.0122. Decided positions are 60% of tail afterstates, so this plausibly cancels.
+The 15% anchors were not enough, and nothing in the acceptance gate watched them.
+
+Caveat: each probe plays its own games, so `h7_final` vs `h7_best` is confounded by distribution;
+on the shared corpus validation set they are identical to four decimals. Do not conclude one is
+better. The decided regression is trustworthy — it appears in both checkpoints at every horizon.
+
+This also **meets §3.3's own re-open condition** for decidedness tensor features: there is now
+measurable error on decided positions. It was created by our own fine-tune rather than found in
+the baseline, but the capacity argument now has the evidence it lacked.
+
+### 11.4 It is data-limited after all
+
+Subtract the floor and the train/valid gap inverts. The training pool is the newest shell (seen,
+repeated up to the cap); validation is held out:
+
+```text
+      records  repeats |  KL train  KL valid  ratio
+ D_1   37,312     50.0 |    0.0092    0.0175   1.90x   (step 500)
+ D_1                   |    0.0023    0.0174   7.63x   (step 4000)
+ D_2  139,614     50.0 |    0.0124    0.0294   2.37x
+ D_3  200,012     50.0 |    0.0184    0.0255   1.39x
+ D_4  370,381     44.2 |    0.0148    0.0222   1.50x
+ D_5  442,176     37.1 |    0.0085    0.0183   2.15x
+ D_6  656,302     25.0 |    0.0146    0.0162   1.11x
+ D_7   41,465     99.9 |    0.0049    0.0135   2.78x
+```
+
+`D_1`'s training error falls 4× while validation moves by 0.0001 — §7.5's data-limited signature,
+and the ratio tracks shell size monotonically. **An earlier reading of this session called the run
+"not data-limited"; that was computed from raw BCE gaps without subtracting the floor, where the
+0.207 constant squashes a 7.6× ratio into a 0.015 nothing.** The plateau is memorisation, not
+gradient noise: `V*` is a deterministic function of the board, so at `p=y` the per-example
+gradient is exactly zero and there is no label noise to average over.
+
+---
+
+## 12. Pools and prep — generate once, shape freely
+
+Corpus generation used to be one step, so changing a pure filter cost a full regeneration:
+288 minutes and 92 solver core-hours. The split now follows the cost.
+
+```bash
+# Slow, additive, append-only. One directory per batch. --batch-id MUST be unique.
+./build/src/tools/endgame_exact_gen --checkpoint <stem> --benchmark-report <bench.json> \
+  --lucky-yams --games 64000 --max-horizon 7 --preservation-per-game 64 \
+  --seed 20260805 --batch-id 0 --pool-out artifacts/endgame_pilot/pool_b0
+
+# Seconds. Every shaping argument lives here and is free to vary.
+./build/src/tools/endgame_corpus_prep \
+  --pool artifacts/endgame_pilot/pool_b0 --pool artifacts/endgame_pilot/pool_b1 \
+  --experiment-spec artifacts/endgame_pilot/experiment_spec.json \
+  --min-horizon 1 --max-horizon 7 --undecided-fraction 0.85 --preservation-per-game 32 \
+  --out artifacts/endgame_pilot/<corpus>
+```
+
+A pool is raw on purpose: every shell down to terminal `D_0`, decided and undecided alike,
+duplicates intact, both splits in one shard. Prep filters, subsamples preservation, deduplicates,
+balances and splits. `--max-horizon` can be **narrowed** at prep but never widened.
+
+**What is baked into the games and cannot be reconciled at prep:** the baseline checkpoint (it
+played the games *and* labelled the preservation set), the ruleset, the split seed, and the
+seed scheme. Prep refuses to merge pools that disagree on any of them.
+
+**Batch identity is load-bearing.** `game_id` is now `(batch_id << 32) | local_index` and the
+per-game RNG seed is a hash of it. The old derivation was `seed + local_index`, under which two
+batches seeded 1000 and 1001 replayed 63,999 of the same 64,000 games and every batch restarted
+`game_id` at 0 — which would have corrupted the split, `root_id` and all dedup provenance on the
+first merge. Manifests record `game_seed_scheme: 2`; prep refuses to mix schemes. **This changes
+which games a given `--seed` produces, so pre-2026-08-07 corpora are only reproducible from their
+recorded commit.**
+
+The integration test pins the properties that make this safe: a single-pool prep is byte-identical
+to the old one-shot generator on the same games, merging is independent of `--pool` order, two
+batches sharing a seed produce different games, and a duplicate `--batch-id` is rejected.
+
+**What the split costs.** Fishing for hyperparameters used to cost 3.4 hours; it now costs
+seconds. Prep still writes a hashed `preflight_manifest.json` freezing the trainer arguments
+before a single record is written, and the corpus manifest names it — so the declaration still
+precedes the corpus. But the guard is now a record, not a barrier. The real protection remains
+the tournament being the only gate.
 
 ---
 
@@ -434,7 +581,8 @@ newest share. Beyond that:
 ./build/src/tools/endgame_decided_probe --checkpoint <stem> --lucky-yams \
   --games 500 --gate-horizon 15 --exact-horizon 6 --exact-threads 20 --json-out out.json
 
-# Corpus generation / training: §7.1 / §7.4
+# Pool generation (slow, additive) / corpus shaping (seconds): §12
+# One-shot corpus generation / training: §7.1 / §7.4
 ```
 
 Test suites: `ctest --test-dir build -R 'endgame|solver_tests'`. `endgame_tests` runs with

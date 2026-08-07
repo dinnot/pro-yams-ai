@@ -114,6 +114,12 @@ target_link_libraries(endgame_exact_gen PRIVATE
 )
 target_include_directories(endgame_exact_gen PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
+add_executable(endgame_corpus_prep endgame_corpus_prep.cc)
+target_link_libraries(endgame_corpus_prep PRIVATE
+    endgame engine solver nlohmann_json::nlohmann_json
+)
+target_include_directories(endgame_corpus_prep PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
 add_executable(endgame_exact_train endgame_exact_train.cc)
 target_link_libraries(endgame_exact_train PRIVATE
     endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json

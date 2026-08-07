@@ -1,5 +1,5 @@
 if(NOT DEFINED BENCH OR NOT DEFINED GEN OR NOT DEFINED TRAIN OR
-   NOT DEFINED CHECKPOINT OR
+   NOT DEFINED PREP OR NOT DEFINED CHECKPOINT OR
    NOT DEFINED CONFIG OR NOT DEFINED WORK)
     message(FATAL_ERROR "generator integration test is missing paths")
 endif()
@@ -124,3 +124,144 @@ foreach(FIELD IN ITEMS train_record_hash validation_record_hash)
         message(FATAL_ERROR "seeded manifest field differs: ${FIELD}")
     endif()
 endforeach()
+
+# ---------------------------------------------------------------------------
+# Raw pools: generate once, shape many times.
+#
+# Both batches use the SAME --seed, so they are also the regression test for
+# the game-id collision: under the old `seed + local_index` derivation they
+# would have replayed identical games.
+# ---------------------------------------------------------------------------
+foreach(BATCH IN ITEMS 0 1)
+    execute_process(
+        COMMAND "${GEN}"
+            --checkpoint "${CHECKPOINT}"
+            --baseline-config "${CONFIG}"
+            --benchmark-report "${BENCHMARK_REPORT}"
+            --lucky-yams
+            --games 32
+            --max-horizon 1
+            --preservation-per-game 2
+            --batch-games 16
+            --inference-batch 64
+            --solver-threads 2
+            --tensor-check-roots 8
+            --seed 20260805
+            --batch-id "${BATCH}"
+            --pool-out "${WORK}/pool_${BATCH}"
+        RESULT_VARIABLE POOL_RESULT
+    )
+    if(NOT POOL_RESULT EQUAL 0)
+        message(FATAL_ERROR "endgame pool batch ${BATCH} failed: ${POOL_RESULT}")
+    endif()
+endforeach()
+
+file(READ "${WORK}/pool_0/pool_manifest.json" POOL0_MANIFEST)
+file(READ "${WORK}/pool_1/pool_manifest.json" POOL1_MANIFEST)
+string(JSON POOL0_HASH GET "${POOL0_MANIFEST}" pool record_hash)
+string(JSON POOL1_HASH GET "${POOL1_MANIFEST}" pool record_hash)
+if(POOL0_HASH STREQUAL POOL1_HASH)
+    message(FATAL_ERROR
+        "pool batches sharing a --seed produced identical games: batch ids are "
+        "not reaching the per-game RNG")
+endif()
+
+# A corpus prepped from one pool must equal what the one-shot path produced
+# from the same games. This is what makes the split safe to adopt.
+execute_process(
+    COMMAND "${PREP}"
+        --pool "${WORK}/pool_0"
+        --experiment-spec "${EXPERIMENT_SPEC}"
+        --min-horizon 1
+        --max-horizon 1
+        --undecided-fraction 0
+        --preservation-per-game 2
+        --out "${WORK}/prep_single"
+    RESULT_VARIABLE PREP_RESULT
+)
+if(NOT PREP_RESULT EQUAL 0)
+    message(FATAL_ERROR "endgame corpus prep failed: ${PREP_RESULT}")
+endif()
+foreach(SHARD IN ITEMS train_000.exactdb valid_000.exactdb)
+    file(SHA256 "${WORK}/first/${SHARD}" LEGACY_HASH)
+    file(SHA256 "${WORK}/prep_single/${SHARD}" PREP_HASH)
+    if(NOT LEGACY_HASH STREQUAL PREP_HASH)
+        message(FATAL_ERROR
+            "prep from a pool differs from the one-shot generator: ${SHARD}")
+    endif()
+endforeach()
+
+# Merging is order-independent: --pool sequence must not reach the output.
+foreach(ORDER IN ITEMS forward reverse)
+    if(ORDER STREQUAL forward)
+        set(FIRST_POOL "${WORK}/pool_0")
+        set(SECOND_POOL "${WORK}/pool_1")
+    else()
+        set(FIRST_POOL "${WORK}/pool_1")
+        set(SECOND_POOL "${WORK}/pool_0")
+    endif()
+    execute_process(
+        COMMAND "${PREP}"
+            --pool "${FIRST_POOL}"
+            --pool "${SECOND_POOL}"
+            --experiment-spec "${EXPERIMENT_SPEC}"
+            --min-horizon 1
+            --max-horizon 1
+            --undecided-fraction 0
+            --preservation-per-game 2
+            --out "${WORK}/prep_${ORDER}"
+        RESULT_VARIABLE MERGE_RESULT
+    )
+    if(NOT MERGE_RESULT EQUAL 0)
+        message(FATAL_ERROR "endgame pool merge (${ORDER}) failed: ${MERGE_RESULT}")
+    endif()
+endforeach()
+foreach(SHARD IN ITEMS train_000.exactdb valid_000.exactdb)
+    file(SHA256 "${WORK}/prep_forward/${SHARD}" FORWARD_HASH)
+    file(SHA256 "${WORK}/prep_reverse/${SHARD}" REVERSE_HASH)
+    if(NOT FORWARD_HASH STREQUAL REVERSE_HASH)
+        message(FATAL_ERROR "pool merge depends on --pool order: ${SHARD}")
+    endif()
+endforeach()
+
+# Merging a batch with itself would double every game id.
+execute_process(
+    COMMAND "${PREP}"
+        --pool "${WORK}/pool_0"
+        --pool "${WORK}/pool_0"
+        --experiment-spec "${EXPERIMENT_SPEC}"
+        --min-horizon 1
+        --max-horizon 1
+        --undecided-fraction 0
+        --out "${WORK}/prep_duplicate"
+    RESULT_VARIABLE DUPLICATE_RESULT
+    OUTPUT_QUIET
+    ERROR_QUIET
+)
+if(DUPLICATE_RESULT EQUAL 0)
+    message(FATAL_ERROR "prep accepted two pools sharing a batch id")
+endif()
+
+# And the merged corpus must train.
+execute_process(
+    COMMAND "${TRAIN}"
+        --checkpoint "${CHECKPOINT}"
+        --baseline-config "${CONFIG}"
+        --corpus "${WORK}/prep_forward/manifest.json"
+        --min-horizon 1
+        --max-horizon 1
+        --steps-per-stage 1
+        --batch-size 32
+        --learning-rate 0.0001
+        --eval-every 1
+        --eval-chunk 64
+        --eval-cap-per-pool 64
+        --tensor-threads 2
+        --max-record-repeat 100
+        --seed 1701
+        --out "${WORK}/trained_from_pools"
+    RESULT_VARIABLE POOL_TRAIN_RESULT
+)
+if(NOT POOL_TRAIN_RESULT EQUAL 0)
+    message(FATAL_ERROR "training from merged pools failed: ${POOL_TRAIN_RESULT}")
+endif()

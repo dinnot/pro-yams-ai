@@ -18,6 +18,11 @@ using Json = nlohmann::ordered_json;
 
 inline constexpr int kManifestSchemaVersion = 1;
 
+// Raw pool batches written by endgame_exact_gen --pool-out and merged by
+// endgame_corpus_prep. Separate from the corpus schema because a pool is a
+// different artifact: unfiltered, unbalanced, both splits in one shard.
+inline constexpr int kPoolSchemaVersion = 1;
+
 inline std::string normalize_checkpoint_stem(std::string path) {
     constexpr const char* suffix = ".model";
     if (path.size() >= 6 && path.compare(path.size() - 6, 6, suffix) == 0) {

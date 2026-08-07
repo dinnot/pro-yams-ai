@@ -47,6 +47,7 @@ if(EXISTS "${ENDGAME_FIXTURE_CHECKPOINT}.model" AND
             -DBENCH=$<TARGET_FILE:endgame_exact_bench>
             -DGEN=$<TARGET_FILE:endgame_exact_gen>
             -DTRAIN=$<TARGET_FILE:endgame_exact_train>
+            -DPREP=$<TARGET_FILE:endgame_corpus_prep>
             -DCHECKPOINT=${ENDGAME_FIXTURE_CHECKPOINT}
             -DCONFIG=${ENDGAME_FIXTURE_CONFIG}
             -DWORK=${CMAKE_CURRENT_BINARY_DIR}/generator_integration_artifacts
