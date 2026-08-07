@@ -2,9 +2,10 @@
 
 **Written:** 2026-08-06, end of session
 **Purpose:** resume the doc-18 pilot from a cold start without re-deriving anything
-**Reads with:** `17_endgame_exact_value_db.md` (design), `18_endgame_exact_pilot_impl_plan.md`
-(plan, revised this session — see its §15), `19_endgame_retrograde_followup_impl_plan.md`
-(follow-up)
+**Reads with:** `21_endgame_plan_of_record.md` — **read that first**, it is the current plan
+and supersedes parts of every other endgame doc. Then `17_endgame_exact_value_db.md` (design),
+`18_endgame_exact_pilot_impl_plan.md` (pilot plan, see its §15),
+`19_endgame_retrograde_followup_impl_plan.md` (follow-up)
 
 ---
 

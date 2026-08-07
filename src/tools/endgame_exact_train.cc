@@ -485,6 +485,38 @@ std::vector<const CorpusRecord*> filter_decidedness(
     return out;
 }
 
+// Positions the policy chose, versus siblings it rejected. Expectimax queries
+// ~18 rejected placements for every one it takes, so accuracy on the rejected
+// population is what a backed-up target actually rests on. 98% of the corpus is
+// already counterfactual; this measures whether that translates into equal
+// accuracy, which is the assumption doc 19's backup silently depends on.
+std::vector<const CorpusRecord*> filter_origin(
+    const std::vector<const CorpusRecord*>& records, OriginKind kind) {
+    std::vector<const CorpusRecord*> out;
+    for (const CorpusRecord* record : records) {
+        if (record->origin_kind == kind) out.push_back(record);
+    }
+    return out;
+}
+
+Json origin_json(ProYamsNet& model, torch::Device device,
+                 const std::vector<const CorpusRecord*>& records,
+                 const Dataset& dataset, int input_width, int chunk_size) {
+    const auto on_policy = filter_origin(records, OriginKind::kOnPolicyRoot);
+    const auto counterfactual =
+        filter_origin(records, OriginKind::kImmediateCounterfactual);
+    Json out = Json::object();
+    if (!on_policy.empty()) {
+        out["on_policy"] = stats_json(evaluate(model, device, on_policy, dataset,
+                                               input_width, chunk_size));
+    }
+    if (!counterfactual.empty()) {
+        out["counterfactual"] = stats_json(evaluate(
+            model, device, counterfactual, dataset, input_width, chunk_size));
+    }
+    return out;
+}
+
 DecidednessStats evaluate_by_decidedness(
     ProYamsNet& model, torch::Device device,
     const std::vector<const CorpusRecord*>& records, const Dataset& dataset,
@@ -928,9 +960,14 @@ int main(int argc, char** argv) {
                 const auto selected = capped(
                     dataset.valid_exact[static_cast<size_t>(eval_h)],
                     opt.eval_cap_per_pool);
-                baseline_by_horizon[std::to_string(eval_h)] = stats_json(
+                Json baseline_shell = stats_json(
                     evaluate(baseline.model_mut(), device, selected, dataset,
                              checkpoint_cfg.input_size, opt.eval_chunk));
+                baseline_shell["by_origin"] = origin_json(
+                    baseline.model_mut(), device, selected, dataset,
+                    checkpoint_cfg.input_size, opt.eval_chunk);
+                baseline_by_horizon[std::to_string(eval_h)] =
+                    std::move(baseline_shell);
             }
 
             const int audit_cap = opt.eval_cap_per_pool <= 0
@@ -1035,6 +1072,9 @@ int main(int argc, char** argv) {
                             evaluate_by_decidedness(
                                 trainer.model_mut(), device, selected, dataset,
                                 checkpoint_cfg.input_size, opt.eval_chunk));
+                        shell["by_origin"] = origin_json(
+                            trainer.model_mut(), device, selected, dataset,
+                            checkpoint_cfg.input_size, opt.eval_chunk);
                         exact_by_horizon[std::to_string(eval_h)] = std::move(shell);
                     }
                     const DecidednessStats decidedness = evaluate_by_decidedness(
