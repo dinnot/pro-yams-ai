@@ -231,6 +231,10 @@ void materialize(const std::vector<Position>& positions, const PrecomputedTables
     for (std::thread& w : workers) w.join();
 }
 
+// Rows per forward. Keeps the per-call allocation constant across the march
+// instead of scaling with the branching factor.
+constexpr int kMaxForwardRows = 65536;
+
 struct BackupStats {
     double mean_move = 0.0;   // |backup - student prediction|, defined at any depth
     double mean_target = 0.0;
@@ -311,17 +315,31 @@ BackupStats backup_pass(const std::vector<Position>& positions, ProYamsNet& teac
             }
         });
 
-        auto to_input = [&](std::vector<float>& buf, int n) {
-            auto t = torch::from_blob(buf.data(), {n, Yams1v1::kTensorSize}, torch::kFloat32);
-            if (input_width < Yams1v1::kTensorSize) t = t.slice(1, 0, input_width).contiguous();
-            return t.to(device);
+        // Forward in fixed-size row slices rather than one call per chunk.
+        // Children per position run ~20 at D_7 to ~390 at D_150, so a
+        // position-sized chunk would grow the single allocation 20x across the
+        // march and put a deep shell at risk of exhausting VRAM hours in.
+        auto forward_rows = [&](ProYamsNet& net, std::vector<float>& buf, int n) {
+            std::vector<float> out(static_cast<size_t>(n));
+            for (int begin_row = 0; begin_row < n; begin_row += kMaxForwardRows) {
+                const int take = std::min(kMaxForwardRows, n - begin_row);
+                auto t = torch::from_blob(
+                    buf.data() + static_cast<size_t>(begin_row) * Yams1v1::kTensorSize,
+                    {take, Yams1v1::kTensorSize}, torch::kFloat32);
+                if (input_width < Yams1v1::kTensorSize) {
+                    t = t.slice(1, 0, input_width).contiguous();
+                }
+                auto slice = net.forward(t.to(device)).to(torch::kCPU).contiguous().view({-1});
+                std::memcpy(out.data() + begin_row, slice.data_ptr<float>(),
+                            static_cast<size_t>(take) * sizeof(float));
+            }
+            return out;
         };
-        auto child_out =
-            teacher.forward(to_input(pooled, rows)).to(torch::kCPU).contiguous().view({-1});
-        auto self_out = student.forward(to_input(self_rows, static_cast<int>(span)))
-                            .to(torch::kCPU).contiguous().view({-1});
-        const float* cptr = child_out.data_ptr<float>();
-        const float* sptr = self_out.data_ptr<float>();
+        const std::vector<float> child_vals = forward_rows(teacher, pooled, rows);
+        const std::vector<float> self_vals =
+            forward_rows(student, self_rows, static_cast<int>(span));
+        const float* cptr = child_vals.data();
+        const float* sptr = self_vals.data();
 
         std::vector<double> backed(span);
         parallel_for(span, [&](size_t j, SolverBuffers& local) {
