@@ -423,7 +423,8 @@ newest share. Beyond that:
 4. ~~**Spec/corpus coupling**~~ — **done**, §12. Prep owns every shaping argument now.
 5. ~~**Commit the branch.**~~ — done, §7.3.
 6. **Doc 19 is untouched** and still assumes dense complete groups. Any closure run must
-   prep with `--undecided-fraction 0 --keep-duplicates`; the pool already keeps everything.
+   prep with `--undecided-fraction 0 --keep-duplicates`; the pool already keeps everything
+   except `D_0`, which a closure pass rebuilds with one `compute_duel` per leaf.
 7. **Guard the decided half.** §11.3 — the fine-tune regressed decided-position accuracy 2.2×
    and nothing in the training loop was watching. Preservation covers horizon > K only.
 8. **Lower the learning rate.** Every stage's best checkpoint lands at step 500–2000 of 4000.
@@ -542,9 +543,19 @@ Corpus generation used to be one step, so changing a pure filter cost a full reg
   --out artifacts/endgame_pilot/<corpus>
 ```
 
-A pool is raw on purpose: every shell down to terminal `D_0`, decided and undecided alike,
-duplicates intact, both splits in one shard. Prep filters, subsamples preservation, deduplicates,
-balances and splits. `--max-horizon` can be **narrowed** at prep but never widened.
+A pool is raw on purpose: every shell from `D_1` to `K`, decided and undecided alike, duplicates
+intact, both splits in one shard. Prep filters, subsamples preservation, deduplicates, balances
+and splits. `--max-horizon` can be **narrowed** at prep but never widened.
+
+**The one thing a pool does not store is `D_0`**, and the reason is not §5's "it carries no
+signal" — it is that a terminal value is a single `compute_duel` call on a full sheet, so storing
+it is redundancy rather than deferred optionality. The decided/undecided ratio is a real choice
+worth deferring because every decided record cost an exact solve; `D_0` costs nothing to rebuild
+from the `D_1` boards, including for a future doc-19 closure. The floor also stops the depth-1
+root being solved at all, which produces nothing else: its own `D_1` label is a duplicate of a
+depth-2 root's counterfactual, and prep would drop it. Measured on a 300-game `K=3` pool: 19.1%
+smaller, one third fewer root solves, and the prepped corpus byte-identical either way.
+Prep refuses `--min-horizon 0` rather than silently producing an empty shell.
 
 **What is baked into the games and cannot be reconciled at prep:** the baseline checkpoint (it
 played the games *and* labelled the preservation set), the ruleset, the split seed, and the

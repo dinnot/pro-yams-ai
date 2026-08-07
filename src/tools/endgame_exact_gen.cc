@@ -254,7 +254,15 @@ Options parse_options(int argc, char** argv) {
                 "--experiment-spec, --min-horizon, --undecided-fraction and "
                 "--keep-duplicates belong to endgame_corpus_prep, not to --pool-out");
         }
-        opt.min_horizon = 0;
+        // Everything a solve produces is kept — except the terminal shell.
+        // D_0 is not a deferred choice like the decided/undecided ratio: its
+        // value is one compute_duel call on a full sheet, so storing it is
+        // redundancy rather than optionality, and doc 20 §5 measured that it
+        // carries no training signal self-play does not already supply. The
+        // floor also stops the depth-1 root being solved, which produces
+        // nothing else — its own D_1 label is a duplicate of a depth-2 root's
+        // counterfactual.
+        opt.min_horizon = 1;
         opt.undecided_fraction = 0.0;
         opt.deduplicate = false;
         if (static_cast<uint64_t>(opt.games) > kMaxGamesPerBatch) {
@@ -1026,6 +1034,7 @@ int main(int argc, char** argv) {
                 {"games", opt.games},
                 {"first_game_id", global_game_id(opt.batch_id, 0)},
                 {"game_seed_scheme", kGameSeedScheme},
+                {"min_exact_horizon", opt.min_horizon},
                 {"max_exact_horizon", opt.max_horizon},
                 {"preservation_per_game", opt.preservation_per_game}};
             pool_manifest["generator"] = preflight.at("generator");

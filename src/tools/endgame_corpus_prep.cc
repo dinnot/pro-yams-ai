@@ -142,6 +142,7 @@ struct LoadedPool {
     Json manifest;
     PoolIdentity identity;
     uint32_t batch_id = 0;
+    int min_exact_horizon = 1;
     int max_exact_horizon = 0;
     uint64_t games = 0;
     std::vector<CorpusRecord> records;
@@ -174,6 +175,8 @@ LoadedPool load_pool(const std::string& dir) {
     }
     pool.identity = identity_of(pool.manifest);
     pool.batch_id = pool.manifest.at("batch").at("batch_id").get<uint32_t>();
+    pool.min_exact_horizon =
+        pool.manifest.at("batch").value("min_exact_horizon", 1);
     pool.max_exact_horizon =
         pool.manifest.at("batch").at("max_exact_horizon").get<int>();
     pool.games = pool.manifest.at("batch").at("games").get<uint64_t>();
@@ -415,10 +418,20 @@ int main(int argc, char** argv) {
                   });
 
         int pool_frontier = pools.front().max_exact_horizon;
+        int pool_floor = pools.front().min_exact_horizon;
         uint64_t total_games = 0;
         for (const LoadedPool& pool : pools) {
             pool_frontier = std::min(pool_frontier, pool.max_exact_horizon);
+            pool_floor = std::max(pool_floor, pool.min_exact_horizon);
             total_games += pool.games;
+        }
+        if (opt.min_horizon < pool_floor) {
+            throw std::runtime_error(
+                "--min-horizon " + std::to_string(opt.min_horizon) +
+                " is below the pools' shallowest stored shell (D_" +
+                std::to_string(pool_floor) +
+                "). D_0 is deliberately not stored: a terminal value is one "
+                "compute_duel call, so it is recomputed rather than shipped");
         }
         if (opt.max_horizon < 0) opt.max_horizon = pool_frontier;
         if (opt.max_horizon <= 0 || opt.max_horizon > pool_frontier) {
