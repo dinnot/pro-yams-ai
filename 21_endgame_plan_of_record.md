@@ -84,24 +84,19 @@ Test: one shell, `--min-horizon 6 --max-horizon 6`, 40,000 steps.
 Cheapest test on the list — a full 7-stage run is 136 seconds. Needs a purpose-built
 diagnostic corpus with its own spec; do not weaken the spec guard to run it.
 
-**4.2 Does the tensor determine `V*`? — ANSWERED 2026-08-07: yes.**
-`endgame_identifiability` generates every exact record's tensor, hashes it, and re-checks
-every candidate group byte-for-byte so a 64-bit collision cannot be misread as a real one.
+**4.2 Does the tensor determine `V*`? — yes, structurally. Not an open question.**
 
-```text
-                 validation      train
-records            189,389    1,887,262
-collisions               0            0
-irreducible KL         0.0          0.0
-```
+The tensor encodes every cell of both players' sheets directly (`tensor.cc` Group A reads
+`board.cells[player][col][row]` verbatim), so two different boards cannot produce the same
+input. No measurement was needed and none is needed again — inspect the feature layout.
 
-At SP10's 986-wide input, **not one pair of positions with different `V*` shares a tensor**
-— across 2.08M exact records. Identifiability imposes no floor at all, so a sufficiently
-large network could in principle reach zero error. Nothing wider needs testing: 1010 is a
-superset of 986's features and can only separate more.
+Confirmed empirically anyway, before the structural argument was noticed: zero collisions
+across 2.08M exact records at width 986, irreducible KL 0.0. `endgame_identifiability`
+remains in the tree, and becomes worth re-running only if a future tensor version stops
+encoding the board losslessly — a hashed, bucketed or otherwise lossy representation.
 
-This removes one of the three explanations for the ~0.016 residual. It is capacity or
-optimisation, which makes §4.1 the decisive test rather than one of three.
+Consequence: identifiability was never one of the three explanations. The residual is
+capacity or optimisation, and §4.1 separates those.
 
 **4.3 Is capacity the ceiling?** Only ask after 4.1 and 4.2. If yes, `checkpoints/mlp-512/
 selfplay12` (RunB-800k, 3×512, tensor 1010) is available.
