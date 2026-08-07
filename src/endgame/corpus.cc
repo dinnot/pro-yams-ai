@@ -238,7 +238,8 @@ void check_board(const BoardState& board) {
 }
 
 bool valid_enum(TargetKind kind) {
-    return kind == TargetKind::kExact || kind == TargetKind::kPreserveBaseline;
+    return kind == TargetKind::kExact || kind == TargetKind::kPreserveBaseline ||
+           kind == TargetKind::kBackedUp;
 }
 bool valid_enum(OriginKind kind) {
     return kind == OriginKind::kOnPolicyRoot ||
@@ -279,7 +280,7 @@ void validate_corpus_record(const CorpusRecord& record,
         !valid_enum(record.split)) {
         throw std::runtime_error("corpus record has invalid enum value");
     }
-    if (record.target_kind == TargetKind::kExact) {
+    if (is_shell_target(record.target_kind)) {
         if (record.horizon > metadata.max_exact_horizon) {
             throw std::runtime_error("exact corpus record exceeds max horizon");
         }
@@ -480,7 +481,8 @@ std::vector<ShellBalance> corpus_balance_decidedness(
     std::map<uint16_t, size_t> undecided_by_shell;
     for (size_t i = 0; i < records.size(); ++i) {
         const CorpusRecord& record = records[i];
-        if (record.target_kind != TargetKind::kExact) continue;
+        // Backed-up records sit in the shells and are balanced with them.
+        if (!is_shell_target(record.target_kind)) continue;
         if (corpus_record_is_decided(record)) {
             decided_by_shell[record.horizon].push_back(i);
         } else {
@@ -577,6 +579,7 @@ const char* to_string(TargetKind kind) {
     switch (kind) {
     case TargetKind::kExact: return "exact";
     case TargetKind::kPreserveBaseline: return "preserve_baseline";
+    case TargetKind::kBackedUp: return "backed_up";
     }
     return "unknown";
 }

@@ -16,7 +16,21 @@ inline constexpr uint32_t kCorpusGameVariant1v1 = 1;
 enum class TargetKind : uint8_t {
     kExact = 1,
     kPreserveBaseline = 2,
+    // One-turn Bellman backup: 1 - PreRollExpectimax(V, next turn) for a named
+    // teacher checkpoint. Structurally an exact-shell record -- same horizon
+    // rules, same balancing, trained the same way -- but its value is only as
+    // good as the teacher, where an exact label is true for the ruleset
+    // forever. Kept distinct so the two can never be merged unnoticed
+    // (doc 19, "Label provenance"): a corpus mixing teachers, or mixing a
+    // teacher with truth, would fail silently and invisibly.
+    kBackedUp = 3,
 };
+
+/// Records that live in the exact shells and are trained as such, whether their
+/// value came from the solver or from a backup.
+inline bool is_shell_target(TargetKind kind) {
+    return kind == TargetKind::kExact || kind == TargetKind::kBackedUp;
+}
 
 enum class OriginKind : uint8_t {
     kOnPolicyRoot = 1,

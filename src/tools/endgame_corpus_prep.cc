@@ -43,6 +43,7 @@ using endgame::CorpusShard;
 using endgame::CorpusShardMetadata;
 using endgame::CorpusSplit;
 using endgame::OriginKind;
+using endgame::is_shell_target;
 using endgame::TargetKind;
 using endgame_tool::Json;
 
@@ -311,7 +312,7 @@ Json exact_target_summary(const std::vector<CorpusRecord>& records) {
     Json histogram = Json::array();
     for (int i = 0; i < 10; ++i) histogram.push_back(0);
     for (const CorpusRecord& record : records) {
-        if (record.target_kind != TargetKind::kExact) continue;
+        if (!is_shell_target(record.target_kind)) continue;
         ++count;
         sum += record.target;
         if (record.target == 0.5) ++draws;
@@ -334,7 +335,7 @@ Json decided_summary(const std::vector<CorpusRecord>& records) {
     };
     std::map<uint16_t, ShellCounts> by_horizon;
     for (const CorpusRecord& record : records) {
-        if (record.target_kind != TargetKind::kExact) continue;
+        if (!is_shell_target(record.target_kind)) continue;
         ShellCounts& counts = by_horizon[record.horizon];
         ++counts.total;
         if (record.horizon == 0 ||
@@ -533,7 +534,7 @@ int main(int argc, char** argv) {
         size_t dropped_frontier_counterfactuals = 0;
         for (LoadedPool& pool : pools) {
             for (CorpusRecord& record : pool.records) {
-                if (record.target_kind == TargetKind::kExact) {
+                if (is_shell_target(record.target_kind)) {
                     if (record.horizon < opt.min_horizon ||
                         record.horizon > opt.max_horizon) {
                         ++dropped_out_of_window;
@@ -610,7 +611,7 @@ int main(int argc, char** argv) {
             std::map<int, std::vector<CorpusRecord>> by_shell;
             std::vector<CorpusRecord> rest;
             for (CorpusRecord& record : records) {
-                if (record.target_kind == TargetKind::kExact) {
+                if (is_shell_target(record.target_kind)) {
                     by_shell[record.horizon].push_back(std::move(record));
                 } else {
                     rest.push_back(std::move(record));
@@ -649,7 +650,7 @@ int main(int argc, char** argv) {
                   std::pair{"validation", &validation_records}}) {
                 const bool present = std::any_of(
                     split->begin(), split->end(), [&](const CorpusRecord& record) {
-                        return record.target_kind == TargetKind::kExact &&
+                        return is_shell_target(record.target_kind) &&
                                record.horizon == h;
                     });
                 if (!present) {
@@ -670,12 +671,12 @@ int main(int argc, char** argv) {
             std::map<uint16_t, size_t> kept;
             std::map<uint16_t, size_t> shell_total;
             for (const CorpusRecord& record : train_records) {
-                if (record.target_kind == TargetKind::kExact) shell_total[record.horizon] += 1;
+                if (is_shell_target(record.target_kind)) shell_total[record.horizon] += 1;
             }
             std::vector<CorpusRecord> subsampled;
             subsampled.reserve(train_records.size());
             for (CorpusRecord& record : train_records) {
-                if (record.target_kind != TargetKind::kExact) {
+                if (!is_shell_target(record.target_kind)) {
                     subsampled.push_back(std::move(record));
                     continue;
                 }

@@ -51,6 +51,7 @@ namespace {
 
 using endgame::CorpusRecord;
 using endgame::CorpusShard;
+using endgame::is_shell_target;
 using endgame::TargetKind;
 using endgame_tool::Json;
 
@@ -155,7 +156,7 @@ int main(int argc, char** argv) {
             if (path.is_relative()) path = manifest_path.parent_path() / path;
             CorpusShard shard = endgame::read_corpus_shard(path.string(), {});
             for (CorpusRecord& record : shard.records) {
-                if (record.target_kind != TargetKind::kExact) continue;
+                if (!is_shell_target(record.target_kind)) continue;
                 if (record.horizon < opt.min_horizon ||
                     record.horizon > max_horizon) {
                     continue;

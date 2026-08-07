@@ -39,6 +39,7 @@ namespace {
 using endgame::CorpusRecord;
 using endgame::CorpusSplit;
 using endgame::OriginKind;
+using endgame::is_shell_target;
 using endgame::TargetKind;
 using endgame_tool::Json;
 
@@ -312,12 +313,12 @@ Dataset load_dataset(const std::filesystem::path& manifest_path,
     validate_dataset_isolation(ds, metadata, corpus_is_balanced);
 
     std::erase_if(ds.records, [min_horizon, max_horizon](const CorpusRecord& record) {
-        return record.target_kind == TargetKind::kExact &&
+        return is_shell_target(record.target_kind) &&
                (record.horizon > max_horizon || record.horizon < min_horizon);
     });
 
     for (const CorpusRecord& record : ds.records) {
-        if (record.target_kind == TargetKind::kExact) {
+        if (is_shell_target(record.target_kind)) {
             auto& pools = record.split == CorpusSplit::kTrain ? ds.train_exact
                                                                : ds.valid_exact;
             pools[record.horizon].push_back(&record);

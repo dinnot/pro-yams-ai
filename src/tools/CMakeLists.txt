@@ -114,6 +114,27 @@ target_link_libraries(endgame_exact_gen PRIVATE
 )
 target_include_directories(endgame_exact_gen PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
+add_executable(endgame_propagate endgame_propagate.cc)
+target_link_libraries(endgame_propagate PRIVATE
+    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    ${TORCH_LIBRARIES}
+)
+target_include_directories(endgame_propagate PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(endgame_backup_gen endgame_backup_gen.cc)
+target_link_libraries(endgame_backup_gen PRIVATE
+    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    ${TORCH_LIBRARIES}
+)
+target_include_directories(endgame_backup_gen PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(endgame_backup_probe endgame_backup_probe.cc)
+target_link_libraries(endgame_backup_probe PRIVATE
+    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    ${TORCH_LIBRARIES}
+)
+target_include_directories(endgame_backup_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
 add_executable(endgame_identifiability endgame_identifiability.cc)
 target_link_libraries(endgame_identifiability PRIVATE
     endgame engine solver nlohmann_json::nlohmann_json
