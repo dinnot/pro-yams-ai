@@ -21,6 +21,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <ATen/Parallel.h>
 #include <torch/torch.h>
 
 #include "endgame/corpus.h"
@@ -728,6 +729,25 @@ void validate_planned_training(const Json& manifest, const Options& opt,
 int main(int argc, char** argv) {
     try {
         const Options opt = parse_options(argc, argv);
+        // --tensor-threads governs one-time materialisation and, via torch's
+        // intraop pool, the per-step batch gather.
+        {
+            // torch's intraop pool serves the per-step batch gather AND torch's
+            // own CPU ops inside train_step. Those pull in opposite directions:
+            // measured over 1,000 steps at batch 8192, the gather falls from
+            // 2.26s at one thread to ~0.99s at six, while train_step rises from
+            // 2.10s to 2.38s and keeps rising. Net ms/step: 4.36 at 1, 3.37 at
+            // 6, 3.87 at 24 — so sizing this from --tensor-threads (24 in every
+            // documented run) gave back nearly all of the gain. Cap it.
+            // PRO_YAMS_GATHER_THREADS overrides for re-measuring, since the
+            // experiment spec pins --tensor-threads and cannot be A/B'd.
+            constexpr int kMaxGatherThreads = 6;
+            const char* override_threads = std::getenv("PRO_YAMS_GATHER_THREADS");
+            torch::set_num_threads(
+                override_threads != nullptr && override_threads[0] != '\0'
+                    ? std::atoi(override_threads)
+                    : std::min(opt.tensor_threads, kMaxGatherThreads));
+        }
         const std::filesystem::path manifest_path(opt.corpus_manifest);
         Json manifest = endgame_tool::load_json(manifest_path);
         endgame_tool::require_manifest_base(manifest);
@@ -1023,8 +1043,11 @@ int main(int argc, char** argv) {
                 ("stage_h" + std::to_string(h) + "_best_exact");
             double last_train_loss = std::numeric_limits<double>::quiet_NaN();
             BalancedSampler newest_sampler(newest, rng);
+            double t_sample = 0.0, t_gather = 0.0, t_step = 0.0;
+            auto clock_now = []{ return std::chrono::steady_clock::now(); };
 
             for (int local_step = 1; local_step <= steps; ++local_step) {
+                const auto t0 = clock_now();
                 std::vector<const CorpusRecord*> batch;
                 batch.reserve(static_cast<size_t>(opt.batch_size));
                 newest_sampler.sample(newest_count, batch);
@@ -1037,18 +1060,37 @@ int main(int argc, char** argv) {
                 }
                 sample_pool(dataset.train_preserve, preserve_count, rng, batch);
                 std::shuffle(batch.begin(), batch.end(), rng);
-                for (int i = 0; i < opt.batch_size; ++i) {
-                    const CorpusRecord& record = *batch[static_cast<size_t>(i)];
-                    std::memcpy(
-                        batch_states.data() +
-                            static_cast<size_t>(i) * checkpoint_cfg.input_size,
-                        stored_tensor(dataset, &record),
-                        static_cast<size_t>(checkpoint_cfg.input_size) * sizeof(float));
-                    batch_targets[static_cast<size_t>(i)] = record.target;
-                }
+                const auto t1 = clock_now();
+                // Gathering the batch is ~32 MB of scattered reads out of a
+                // multi-GB materialised dataset, and single-threaded it was the
+                // step's bottleneck -- the GPU sat at ~40% waiting on it. Rows
+                // are independent, so this is a plain parallel copy. Uses
+                // torch's intraop pool (sized from --tensor-threads at startup)
+                // rather than a private one, since a per-step thread launch
+                // would cost more than the copy it parallelises.
+                const int input_width = checkpoint_cfg.input_size;
+                at::parallel_for(
+                    0, opt.batch_size, /*grain_size=*/128,
+                    [&](int64_t begin, int64_t end) {
+                        for (int64_t i = begin; i < end; ++i) {
+                            const CorpusRecord& record =
+                                *batch[static_cast<size_t>(i)];
+                            std::memcpy(
+                                batch_states.data() +
+                                    static_cast<size_t>(i) * input_width,
+                                stored_tensor(dataset, &record),
+                                static_cast<size_t>(input_width) * sizeof(float));
+                            batch_targets[static_cast<size_t>(i)] = record.target;
+                        }
+                    });
+                const auto t2 = clock_now();
                 const double loss = trainer.train_step(batch_states.data(),
                                                        batch_targets.data(),
                                                        opt.batch_size);
+                const auto t3 = clock_now();
+                t_sample += std::chrono::duration<double>(t1 - t0).count();
+                t_gather += std::chrono::duration<double>(t2 - t1).count();
+                t_step   += std::chrono::duration<double>(t3 - t2).count();
                 if (!std::isnan(loss)) last_train_loss = loss;
                 ++global_step;
 
@@ -1142,6 +1184,11 @@ int main(int argc, char** argv) {
                               << (decided_ok ? "" : "!")
                               << " preserve-p95 " << preserve.p95_abs_error
                               << (improved ? " *" : "") << "\n" << std::flush;
+                    if (std::getenv("PRO_YAMS_GATHER_THREADS") != nullptr)
+                    std::cout << "    [timing] sample " << t_sample << "s gather "
+                              << t_gather << "s train_step " << t_step
+                              << "s  intraop=" << torch::get_num_threads() << "\n"
+                              << std::flush;
                 }
             }
 

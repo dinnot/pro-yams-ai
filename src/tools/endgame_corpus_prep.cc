@@ -54,6 +54,10 @@ struct Options {
     int max_horizon = -1;  // default: the pools' own frontier
     int preservation_per_game = -1;  // default: everything the pools hold
     double undecided_fraction = 0.85;
+    // Data-scaling experiments: keep a deterministic fraction of the TRAIN
+    // exact records and leave validation untouched, so best-achievable
+    // validation KL can be compared across dataset sizes on one yardstick.
+    double train_fraction = 1.0;
     bool deduplicate = true;
 };
 
@@ -69,7 +73,9 @@ void usage() {
         << "  --max-horizon K            default: the pools' solved frontier\n"
         << "  --undecided-fraction X     per-shell undecided target, default 0.85 (0 disables)\n"
         << "  --keep-duplicates          keep repeated positions (strict corpus for child closure)\n"
-        << "  --preservation-per-game N  subsample preservation, default: keep all\n";
+        << "  --preservation-per-game N  subsample preservation, default: keep all\n"
+        << "  --train-fraction X         keep this fraction of train exact records,\n"
+        << "                             default 1.0; validation is never subsampled\n";
 }
 
 Options parse_options(int argc, char** argv) {
@@ -88,13 +94,15 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--undecided-fraction") opt.undecided_fraction = std::stod(next("--undecided-fraction"));
         else if (arg == "--keep-duplicates") opt.deduplicate = false;
         else if (arg == "--preservation-per-game") opt.preservation_per_game = std::stoi(next("--preservation-per-game"));
+        else if (arg == "--train-fraction") opt.train_fraction = std::stod(next("--train-fraction"));
         else if (arg == "-h" || arg == "--help") { usage(); std::exit(0); }
         else throw std::runtime_error("unknown argument: " + arg);
     }
     if (opt.pools.empty() || opt.experiment_spec.empty() || opt.out.empty()) {
         throw std::runtime_error("--pool, --experiment-spec and --out are required");
     }
-    if (opt.min_horizon < 0 || opt.undecided_fraction < 0.0 ||
+    if (opt.train_fraction <= 0.0 || opt.train_fraction > 1.0 ||
+        opt.min_horizon < 0 || opt.undecided_fraction < 0.0 ||
         opt.undecided_fraction >= 1.0 ||
         (opt.preservation_per_game == 0 || opt.preservation_per_game < -1)) {
         throw std::runtime_error("prep counts are invalid");
@@ -594,6 +602,40 @@ int main(int argc, char** argv) {
             }
         }
 
+        // Deterministic stride over the existing order, per shell, exact records
+        // only — preservation and validation are untouched so the comparison
+        // isolates exact-data volume.
+        size_t train_records_dropped = 0;
+        if (opt.train_fraction < 1.0) {
+            std::map<uint16_t, size_t> seen;
+            std::map<uint16_t, size_t> kept;
+            std::map<uint16_t, size_t> shell_total;
+            for (const CorpusRecord& record : train_records) {
+                if (record.target_kind == TargetKind::kExact) shell_total[record.horizon] += 1;
+            }
+            std::vector<CorpusRecord> subsampled;
+            subsampled.reserve(train_records.size());
+            for (CorpusRecord& record : train_records) {
+                if (record.target_kind != TargetKind::kExact) {
+                    subsampled.push_back(std::move(record));
+                    continue;
+                }
+                const uint16_t h = record.horizon;
+                const size_t target = static_cast<size_t>(
+                    opt.train_fraction * static_cast<double>(shell_total[h]));
+                const size_t index = seen[h]++;
+                const size_t want =
+                    (index + 1) * target / std::max<size_t>(1, shell_total[h]);
+                if (want > kept[h]) {
+                    kept[h] = want;
+                    subsampled.push_back(std::move(record));
+                } else {
+                    ++train_records_dropped;
+                }
+            }
+            train_records = std::move(subsampled);
+        }
+
         const std::filesystem::path train_path = out / "train_000.exactdb";
         const std::filesystem::path valid_path = out / "valid_000.exactdb";
         endgame::write_corpus_shard(train_path.string(), metadata, train_records);
@@ -669,6 +711,8 @@ int main(int argc, char** argv) {
              std::vector<uint64_t>(overlapping_games.begin(), overlapping_games.end())},
             {"preservation_per_game", opt.preservation_per_game},
             {"preservation_records_dropped", preservation_dropped},
+            {"train_fraction", opt.train_fraction},
+            {"train_records_subsampled_away", train_records_dropped},
             {"records_outside_window", dropped_out_of_window},
             {"frontier_counterfactuals_dropped", dropped_frontier_counterfactuals}};
         endgame_tool::write_json_atomic(out / "manifest.json", manifest);
