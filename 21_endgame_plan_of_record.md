@@ -1,7 +1,9 @@
 # 21 — Exact endgame supervision: plan of record
 
 **Written:** 2026-08-07
-**Status:** active. This is the current plan; read it before 18/19/20.
+**Status:** superseded on phases 2+ by `22_endgame_propagation_results_and_handoff.md` —
+read that first. This remains authoritative for measurement discipline (§5) and the
+corrections list (§6).
 **Supersedes:** doc 18 §10.3's decision rule, doc 19 §1's start conditions, and any
 statement in doc 20 §§1–10 that conflicts. Doc 20 §11–§12 remain accurate.
 

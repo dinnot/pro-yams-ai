@@ -45,6 +45,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
@@ -177,6 +178,10 @@ struct Entry {
     BoardState board{};
     int8_t perspective_player = 0;
     double target = 0.5;
+    // Whether `target` is exact V* rather than a network's opinion. Only these
+    // may enter the held-out scoring set -- scoring a baseline-labelled
+    // position as if it were truth would report a number that means nothing.
+    bool exact = false;
 };
 
 void encode(const BoardState& board, int perspective, const PrecomputedTables& tables,
@@ -294,6 +299,7 @@ int main(int argc, char** argv) {
                 e.board = record.board;
                 e.perspective_player = record.perspective_player;
                 e.target = record.target;
+                e.exact = record.target_kind == TargetKind::kExact;
                 if (h <= kExactHorizonMax || h == opt.shell_from) {
                     // Exact records here are either permanent labels or (at the
                     // first swept shell) the honest held-out test set.
@@ -337,22 +343,39 @@ int main(int argc, char** argv) {
                 // eval costs far more than it buys -- 20k per horizon already
                 // gives a +/-0.0002 standard error on MAE.
                 constexpr size_t kMaxHoldoutPerHorizon = 20000;
+                // Hold out only genuinely exact entries, whatever --shell-from
+                // is. Keyed off the label, not the horizon, so a sweep started
+                // deeper cannot silently score opinions as truth.
+                size_t exact_here = 0;
+                for (const Entry& e : list) exact_here += e.exact ? 1 : 0;
                 const size_t hold =
-                    (h <= opt.shell_from)
-                        ? std::min(kMaxHoldoutPerHorizon,
-                                   static_cast<size_t>(opt.holdout_fraction *
-                                                       static_cast<double>(list.size())))
-                        : 0;
-                for (size_t i = 0; i < hold && i < list.size(); ++i) {
-                    holdout[h].push_back(list[i]);
+                    std::min(kMaxHoldoutPerHorizon,
+                             static_cast<size_t>(opt.holdout_fraction *
+                                                 static_cast<double>(exact_here)));
+                size_t taken = 0;
+                std::vector<Entry> kept;
+                kept.reserve(list.size());
+                for (Entry& e : list) {
+                    if (e.exact && taken < hold) { holdout[h].push_back(e); ++taken; }
+                    else kept.push_back(e);
                 }
-                for (size_t i = hold; i < list.size() &&
-                                      buffer[h].size() < static_cast<size_t>(opt.positions_per_horizon);
-                     ++i) {
+                list = std::move(kept);
+                // Exact horizons take everything: those labels are ground
+                // truth and cost 51.9 solver core-hours to produce, so there is
+                // no reason to leave 90% of them on disk. Uniform-by-horizon
+                // sampling means a bigger slice changes diversity within the
+                // horizon, not its share of the batch.
+                const size_t cap = (h <= kExactHorizonMax)
+                                       ? std::numeric_limits<size_t>::max()
+                                       : static_cast<size_t>(opt.positions_per_horizon);
+                for (size_t i = 0; i < list.size() && buffer[h].size() < cap; ++i) {
                     buffer[h].push_back(list[i]);
                 }
             }
         }
+
+        pool_records.clear();
+        pool_records.shrink_to_fit();
 
         size_t total = 0;
         for (const auto& [h, list] : buffer) total += list.size();
@@ -363,8 +386,8 @@ int main(int argc, char** argv) {
                   << " GiB of tensors)\n";
         size_t hold_total = 0;
         for (const auto& [h, list] : holdout) hold_total += list.size();
-        std::cout << "Held out for scoring: " << hold_total << " exact positions at D_1.."
-                  << opt.shell_from << "\n" << std::flush;
+        std::cout << "Held out for scoring: " << hold_total << " exact positions across "
+                  << holdout.size() << " horizons\n" << std::flush;
 
         // Materialise once. The position set never changes.
         std::vector<int> horizons;
@@ -481,56 +504,63 @@ int main(int argc, char** argv) {
 
             std::vector<Entry>& slice = buffer[shell];
             double move_sum = 0.0;
-            {
-                std::vector<float> pooled;
-                std::vector<int> off(slice.size()), cnt(slice.size());
-                parallel_for(slice.size(), opt.tensor_threads, [&](size_t i, SolverBuffers& local) {
+            // Chunked: children per position run ~20 at D_7 to ~390 at D_150,
+            // so backing up a whole 30k slice in one allocation would ask for
+            // tens of GB at depth.
+            for (size_t begin = 0; begin < slice.size(); begin += opt.backup_chunk) {
+                const size_t end =
+                    std::min(slice.size(), begin + static_cast<size_t>(opt.backup_chunk));
+                const size_t span = end - begin;
+                std::vector<int> off(span), cnt(span);
+                parallel_for(span, opt.tensor_threads, [&](size_t j, SolverBuffers& local) {
                     GameContext ctx;
-                    rebuild_context_from_board<Yams1v1>(slice[i].board, ctx);
+                    rebuild_context_from_board<Yams1v1>(slice[begin + j].board, ctx);
                     GameState live{};
-                    live.board = slice[i].board;
+                    live.board = slice[begin + j].board;
                     live.rolls_left = 2;
                     solver_get_requests<Yams1v1>(live, ctx, tables, local);
-                    cnt[i] = local.request_count;
+                    cnt[j] = local.request_count;
                 });
                 int rows = 0;
-                for (size_t i = 0; i < slice.size(); ++i) { off[i] = rows; rows += cnt[i]; }
-                pooled.resize(static_cast<size_t>(rows) * Yams1v1::kTensorSize);
-                parallel_for(slice.size(), opt.tensor_threads, [&](size_t i, SolverBuffers& local) {
+                for (size_t j = 0; j < span; ++j) { off[j] = rows; rows += cnt[j]; }
+                std::vector<float> pooled(static_cast<size_t>(rows) * Yams1v1::kTensorSize);
+                parallel_for(span, opt.tensor_threads, [&](size_t j, SolverBuffers& local) {
                     GameContext ctx;
-                    rebuild_context_from_board<Yams1v1>(slice[i].board, ctx);
+                    rebuild_context_from_board<Yams1v1>(slice[begin + j].board, ctx);
                     GameState live{};
-                    live.board = slice[i].board;
+                    live.board = slice[begin + j].board;
                     live.rolls_left = 2;
                     solver_get_requests<Yams1v1>(live, ctx, tables, local);
                     for (int c = 0; c < local.request_count; ++c) {
                         const auto child = exact_make_canonical_afterstate<Yams1v1>(
-                            slice[i].board, ctx, local.requests[c]);
+                            slice[begin + j].board, ctx, local.requests[c]);
                         encode(child.board, child.perspective_player, tables,
                                Yams1v1::kTensorSize,
-                               pooled.data() + static_cast<size_t>(off[i] + c) * Yams1v1::kTensorSize);
+                               pooled.data() +
+                                   static_cast<size_t>(off[j] + c) * Yams1v1::kTensorSize);
                     }
                 });
-                const auto child_vals = forward_rows(teacher.model_mut(), device, pooled, rows,
-                                                     cfg.input_size);
-                std::vector<double> backed(slice.size());
-                parallel_for(slice.size(), opt.tensor_threads, [&](size_t i, SolverBuffers& local) {
+                const auto child_vals =
+                    forward_rows(teacher.model_mut(), device, pooled, rows, cfg.input_size);
+                std::vector<double> backed(span);
+                parallel_for(span, opt.tensor_threads, [&](size_t j, SolverBuffers& local) {
                     GameContext ctx;
-                    rebuild_context_from_board<Yams1v1>(slice[i].board, ctx);
+                    rebuild_context_from_board<Yams1v1>(slice[begin + j].board, ctx);
                     GameState live{};
-                    live.board = slice[i].board;
+                    live.board = slice[begin + j].board;
                     live.rolls_left = 2;
                     solver_get_requests<Yams1v1>(live, ctx, tables, local);
                     for (int c = 0; c < local.request_count; ++c) {
-                        local.evs[c] = child_vals[off[i] + c];
+                        local.evs[c] = child_vals[off[j] + c];
                     }
-                    backed[i] = std::clamp(
-                        1.0 - solver_compute_pre_roll_ev<Yams1v1>(slice[i].board, ctx, tables, local),
+                    backed[j] = std::clamp(
+                        1.0 - solver_compute_pre_roll_ev<Yams1v1>(slice[begin + j].board, ctx,
+                                                                  tables, local),
                         0.0, 1.0);
                 });
-                for (size_t i = 0; i < slice.size(); ++i) {
-                    move_sum += std::abs(backed[i] - slice[i].target);
-                    slice[i].target = backed[i];
+                for (size_t j = 0; j < span; ++j) {
+                    move_sum += std::abs(backed[j] - slice[begin + j].target);
+                    slice[begin + j].target = backed[j];
                 }
             }
             const double mean_move = move_sum / static_cast<double>(slice.size());
