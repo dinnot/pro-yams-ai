@@ -81,11 +81,19 @@ a game — and a conclusion was drawn about V as a whole. A second, smaller erro
 claim: even within a shell, MAE is the wrong functional, because the solver compares ~20 sibling
 afterstates and takes an argmax, so what matters is their *ordering*.
 
-**3.4 We are blind outside the exact frontier.** The only signal past `D_7` was
-`backup_move_from_student`, which measures how much the backup *changes* the value, not whether
-it *corrects* it. 149 shells ran on a statistic that cannot tell those apart. Doc 21 §5.1 specs
-the instrument (rollout calibration, 2,500 rollouts/position, debiased); it is still unbuilt and
-is the single largest gap in the programme.
+**3.4 We were blind outside the exact frontier — now instrumented.** The only signal past `D_7`
+was `backup_move_from_student`, which measures how much the backup *changes* the value, not
+whether it *corrects* it. 149 shells ran on a statistic that cannot tell those apart.
+`endgame_midgame_calibration` now measures it: fixed positions at chosen horizons, X rollouts
+each with the checkpoint's own policy, debiased. **It measures `V^π` calibration, not accuracy
+against `V*`** — a network can be perfectly self-consistent and weak — so report it as
+calibration and never as error.
+
+One detail that would silently corrupt the measurement: **MAE is unusable against rollout
+targets.** Its bias is `~sqrt(2p(1-p)/(πX))` ≈ 0.008 at X=2500, comparable to the errors being
+measured, with no clean correction. BCE is unbiased (linear in the target); KL is biased by
+exactly `1/(2X)` and MSE by `p(1-p)/X`, both subtracted. The tool reports debiased RMSE and KL
+and deliberately does not print MAE.
 
 **3.5 Self-play TD has already made the network a near fixed point of the backup.** TD's
 objective *is* `V ≈ backup(V)`, so applying one more ply finds little to change in the midgame.
@@ -196,7 +204,9 @@ anything else.
 - **Deeper exact frontier.** `K=8` costs ~14× `K=7` per root; ~2,000 depth-8 roots is ~1.5h and
   would give exact ground truth one shell past the frontier — both a better teacher and the
   measurement that phase 2 lacked. Doc 21 §4.6.
-- **Midgame measurement.** Rollout calibration per doc 21 §5.1. The largest gap.
+- ~~**Midgame measurement.**~~ Built: `endgame_midgame_calibration`. Run it on
+  SP10-500k versus any propagation output to see where the value moved. The default set is
+  ~156M placements per checkpoint, ~1.4h at full clock.
 - **Decidedness tensor features.** Re-opened by evidence, still a tensor-width change and so
   incompatible with fine-tuning SP10-500k. Doc 21 §4.2/§4.3.
 - **A wider network is contraindicated** — doc 21 §4.1 showed the residual is a generalization
@@ -215,6 +225,7 @@ endgame_backup_gen       rewrite a shell's targets as backups (offline)
 endgame_propagate        shell-by-shell march  — SUPERSEDED, lost 14 ELO
 endgame_sweep            fixed all-horizon buffer — the current approach
 endgame_shell_eval       per-shell MAE vs exact for many checkpoints, fast
+endgame_midgame_calibration  V^pi calibration past the frontier, rollout-based, debiased
 scripts/cpu_power.sh     night/normal clock cap
 ```
 

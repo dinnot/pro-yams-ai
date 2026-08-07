@@ -114,6 +114,13 @@ target_link_libraries(endgame_exact_gen PRIVATE
 )
 target_include_directories(endgame_exact_gen PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
+add_executable(endgame_midgame_calibration endgame_midgame_calibration.cc)
+target_link_libraries(endgame_midgame_calibration PRIVATE
+    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    ${TORCH_LIBRARIES}
+)
+target_include_directories(endgame_midgame_calibration PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
 add_executable(endgame_sweep endgame_sweep.cc)
 target_link_libraries(endgame_sweep PRIVATE
     endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
