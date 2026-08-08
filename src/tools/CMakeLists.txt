@@ -107,6 +107,16 @@ target_link_libraries(endgame_exact_bench PRIVATE
 )
 target_include_directories(endgame_exact_bench PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
+# Same source, 2v2 instantiation. The endgame solver is templated; the tools
+# pick their variant at build time rather than dispatching at runtime.
+add_executable(endgame_exact_bench_2v2 endgame_exact_bench.cc)
+target_compile_definitions(endgame_exact_bench_2v2 PRIVATE PRO_YAMS_ENDGAME_2V2)
+target_link_libraries(endgame_exact_bench_2v2 PRIVATE
+    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    ${TORCH_LIBRARIES}
+)
+target_include_directories(endgame_exact_bench_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
 add_executable(endgame_exact_gen endgame_exact_gen.cc)
 target_link_libraries(endgame_exact_gen PRIVATE
     endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json

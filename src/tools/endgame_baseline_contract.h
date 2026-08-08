@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdexcept>
+#include <type_traits>
 #include <string>
 #include <optional>
 
@@ -54,16 +55,24 @@ inline BaselineContract load_baseline_contract(const std::string& path) {
     return contract;
 }
 
+// Templated on the traits so the 2v2 tools can validate their own baselines.
+// Defaulted to Yams1v1 so every existing call site is unchanged.
+template <typename Traits>
+constexpr int expected_game_variant() {
+    return std::is_same_v<Traits, Yams1v1> ? kGameVariant1v1 : kGameVariant2v2;
+}
+
+template <typename Traits = Yams1v1>
 inline BaselineContract validate_baseline_contract(
     const std::string& path, const ModelConfig& checkpoint) {
     const BaselineContract contract = load_baseline_contract(path);
-    if (checkpoint.game_variant != kGameVariant1v1 ||
+    if (checkpoint.game_variant != expected_game_variant<Traits>() ||
         contract.input_size != checkpoint.input_size ||
         contract.hidden_layers != checkpoint.hidden_layers ||
         contract.hidden_width != checkpoint.hidden_width ||
         contract.architecture != checkpoint.architecture ||
         checkpoint.input_size !=
-            tensor_size_for_version<Yams1v1>(checkpoint.tensor_version)) {
+            tensor_size_for_version<Traits>(checkpoint.tensor_version)) {
         throw std::runtime_error(
             "baseline YAML does not match checkpoint metadata: yaml=" +
             std::to_string(contract.input_size) + "/" +

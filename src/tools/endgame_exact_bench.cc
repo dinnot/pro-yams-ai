@@ -28,6 +28,15 @@
 
 namespace {
 
+// Selected at build time so the same source yields the 1v1 and 2v2 benchmarks.
+// The endgame solver is templated; only this tool's concrete uses need switching.
+#if defined(PRO_YAMS_ENDGAME_2V2)
+using G = Yams2v2;
+#else
+using G = Yams1v1;
+#endif
+
+
 using endgame_tool::Json;
 
 struct Options {
@@ -104,33 +113,33 @@ Options parse_options(int argc, char** argv) {
         opt.baseline_config =
             (std::filesystem::path(opt.checkpoint).parent_path() / "config.yaml").string();
     }
-    if (opt.max_live_depth <= 0 || opt.max_live_depth >= Yams1v1::kTotalCells ||
+    if (opt.max_live_depth <= 0 || opt.max_live_depth >= G::kTotalCells ||
         opt.roots_per_depth <= 0 || opt.depth_time_budget <= 0.0) {
         throw std::runtime_error("benchmark counts and budgets must be positive");
     }
     return opt;
 }
 
-std::vector<std::vector<BoardState>> sample_roots(
+std::vector<std::vector<BoardStateT<G>>> sample_roots(
     const Options& opt, ProYamsNet& model, torch::Device device,
     const PrecomputedTables& tables) {
-    std::vector<std::vector<BoardState>> roots(
+    std::vector<std::vector<BoardStateT<G>>> roots(
         static_cast<size_t>(opt.max_live_depth + 1));
     SolverConfig greedy;
     std::vector<float> tensor_buffer(
-        static_cast<size_t>(kMaxAfterstateRequests) * Yams1v1::kTensorSize);
+        static_cast<size_t>(kMaxAfterstateRequests) * G::kTensorSize);
 
     for (int game = 0; game < opt.roots_per_depth; ++game) {
         RNG rng(opt.seed + static_cast<uint64_t>(game));
-        GameState state{};
-        GameContext ctx{};
+        GameStateT<G> state{};
+        GameContextT<G> ctx{};
         SolverBuffers buffers{};
-        init_game<Yams1v1>(state, ctx, rng);
-        while (!is_terminal<Yams1v1>(state.board)) {
-            versioned_nn_play_turn<Yams1v1>(model, device, state, ctx, tables,
+        init_game<G>(state, ctx, rng);
+        while (!is_terminal<G>(state.board)) {
+            versioned_nn_play_turn<G>(model, device, state, ctx, tables,
                                              buffers, tensor_buffer, greedy, rng);
             const int horizon =
-                Yams1v1::kTotalCells - static_cast<int>(state.board.cells_filled);
+                G::kTotalCells - static_cast<int>(state.board.cells_filled);
             if (horizon >= 1 && horizon <= opt.max_live_depth) {
                 roots[static_cast<size_t>(horizon)].push_back(state.board);
             }
@@ -180,7 +189,7 @@ int main(int argc, char** argv) {
                     .output_activation;
         }
         const endgame_tool::BaselineContract baseline =
-            endgame_tool::validate_baseline_contract(opt.baseline_config, cfg);
+            endgame_tool::validate_baseline_contract<G>(opt.baseline_config, cfg);
         if (baseline.lucky_yams && *baseline.lucky_yams != opt.lucky_yams) {
             throw std::runtime_error(
                 "requested Lucky Yams rule differs from the baseline YAML");
@@ -230,13 +239,13 @@ int main(int argc, char** argv) {
 
         std::cout << "\ndepth  roots  median_s  p90_s  max_s  live_nodes  requests  terminals   prunes  root_req_p50\n";
         for (int depth = 1; depth <= opt.max_live_depth; ++depth) {
-            ExactEndgameSolver solver(depth, tables);
+            ExactEndgameSolverT<G> solver(depth, tables);
             solver.set_decidedness_pruning(opt.decidedness_pruning);
             std::vector<RootTiming> timings;
             double depth_seconds = 0.0;
             bool budget_exceeded = false;
-            for (const BoardState& board : roots[static_cast<size_t>(depth)]) {
-                const ExactLiveEvaluation value = solver.evaluate_live_pre_roll(board);
+            for (const BoardStateT<G>& board : roots[static_cast<size_t>(depth)]) {
+                const ExactLiveEvaluationT<G> value = solver.evaluate_live_pre_roll(board);
                 const ExactSolveStats stats = solver.stats();
                 timings.push_back({stats.elapsed_seconds, stats.live_nodes,
                                    stats.request_afterstates, stats.terminal_nodes,

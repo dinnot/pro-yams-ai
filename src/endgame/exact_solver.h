@@ -66,8 +66,8 @@ ExactAfterstateT<Traits> exact_make_canonical_afterstate(
 
 template <typename Traits>
 class ExactEndgameSolverT {
-    static_assert(std::is_same_v<Traits, Yams1v1>,
-                  "The exact endgame pilot supports Yams1v1 only");
+    static_assert(std::is_same_v<Traits, Yams1v1> || std::is_same_v<Traits, Yams2v2>,
+                  "exact endgame supports Yams1v1 and Yams2v2");
 
 public:
     explicit ExactEndgameSolverT(int max_live_depth);

@@ -33,8 +33,8 @@ ExactAfterstateT<Traits> exact_make_canonical_afterstate(
     const BoardStateT<Traits>& live_board,
     const GameContextT<Traits>& live_ctx,
     const AfterstateRequest& request) {
-    static_assert(std::is_same_v<Traits, Yams1v1>,
-                  "The exact endgame pilot supports Yams1v1 only");
+    static_assert(std::is_same_v<Traits, Yams1v1> || std::is_same_v<Traits, Yams2v2>,
+                  "exact endgame supports Yams1v1 and Yams2v2");
 
     const int player = live_board.current_player;
     assert(player >= 0 && player < Traits::kNumPlayers);
@@ -110,7 +110,11 @@ double ExactEndgameSolverT<Traits>::terminal_value(
     const int duel = compute_duel<Traits>(board, ctx);
     if (duel == 0) return 0.5;
     const bool team_zero_won = duel > 0;
-    const bool perspective_is_team_zero = perspective_player == 0;
+    // compute_duel returns Team-0-perspective points, and Team 0 is whoever is
+    // a teammate of seat 0 -- {P0} in 1v1, {P0,P2} in 2v2. Seat identity would
+    // be wrong for 2v2; are_teammates(p, 0) reduces to (p == 0) for 1v1, so
+    // this is behaviour-preserving there.
+    const bool perspective_is_team_zero = Traits::are_teammates(perspective_player, 0);
     return team_zero_won == perspective_is_team_zero ? 1.0 : 0.0;
 }
 
@@ -130,22 +134,26 @@ double ExactEndgameSolverT<Traits>::value_afterstate_impl(
 
     check_live_horizon(board);
 
+    if constexpr (Traits::kNumPlayers == 2) {
     if (decidedness_pruning_) {
         const EndgameDecision decision = endgame_decided_bound<Traits>(board);
         if (decision != EndgameDecision::kUndecided) {
             ++stats_.decided_prunes;
             const bool perspective_wins =
                 (decision == EndgameDecision::kPlayer0Wins) ==
-                (perspective_player == 0);
+                Traits::are_teammates(perspective_player, 0);
             return perspective_wins ? 1.0 : 0.0;
         }
+    }
     }
 
     GameContextT<Traits> ctx;
     rebuild_context_from_board<Traits>(board, ctx);
     const double next_player_value =
         evaluate_live_pre_roll_impl(board, ctx, recursion_depth, nullptr);
-    return perspective_player == board.current_player
+    // Teammates share the value; only across teams does it complement. For 1v1
+    // are_teammates(p, q) is (p == q), so this is the original expression.
+    return Traits::are_teammates(perspective_player, board.current_player)
                ? next_player_value
                : 1.0 - next_player_value;
 }
@@ -240,3 +248,10 @@ template ExactAfterstateT<Yams1v1> exact_make_canonical_afterstate<Yams1v1>(
 template ExactAfterstateT<Yams1v1> exact_make_canonical_afterstate<Yams1v1>(
     const BoardStateT<Yams1v1>&, const AfterstateRequest&);
 template class ExactEndgameSolverT<Yams1v1>;
+
+template ExactAfterstateT<Yams2v2> exact_make_canonical_afterstate<Yams2v2>(
+    const BoardStateT<Yams2v2>&, const GameContextT<Yams2v2>&,
+    const AfterstateRequest&);
+template ExactAfterstateT<Yams2v2> exact_make_canonical_afterstate<Yams2v2>(
+    const BoardStateT<Yams2v2>&, const AfterstateRequest&);
+template class ExactEndgameSolverT<Yams2v2>;
