@@ -66,6 +66,7 @@ struct Options {
     int cohort = 256;
     int threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
     uint64_t seed = 20260809;
+    bool decidedness_pruning = true;
     bool lucky_yams = true;
     bool rule_choice_set = false;
 };
@@ -83,7 +84,8 @@ void usage() {
         << "  --exact-through K       solve horizons <= K exactly, default 8\n"
         << "  --cohort N              games evaluated per forward pass, default 256\n"
         << "  --threads N             solver workers\n"
-        << "  --seed N                default 20260809\n";
+        << "  --seed N                default 20260809\n"
+        << "  --no-decidedness-pruning  brute force; use to validate the bound\n";
 }
 
 Options parse_options(int argc, char** argv) {
@@ -102,6 +104,8 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--cohort") opt.cohort = std::stoi(next("--cohort"));
         else if (arg == "--threads") opt.threads = std::stoi(next("--threads"));
         else if (arg == "--seed") opt.seed = std::stoull(next("--seed"));
+        else if (arg == "--no-decidedness-pruning") opt.decidedness_pruning = false;
+        else if (arg == "--decidedness-pruning") opt.decidedness_pruning = true;
         else if (arg == "--lucky-yams") { opt.lucky_yams = true; opt.rule_choice_set = true; }
         else if (arg == "--no-lucky-yams") { opt.lucky_yams = false; opt.rule_choice_set = true; }
         else if (arg == "-h" || arg == "--help") { usage(); std::exit(0); }
@@ -266,7 +270,7 @@ int main(int argc, char** argv) {
                         endgame2v2::PositionRecord& rec = batch[todo[k]];
                         ExactEndgameSolverT<G> solver(static_cast<int>(rec.horizon),
                                                       local_tables);
-                        solver.set_decidedness_pruning(false);
+                        solver.set_decidedness_pruning(opt.decidedness_pruning);
                         rec.target = solver.value_afterstate(rec.board, rec.perspective_player);
                         rec.exact = 1;
                     }

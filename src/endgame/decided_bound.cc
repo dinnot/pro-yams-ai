@@ -145,7 +145,13 @@ int endgame_extremal_column_points(const BoardStateT<Traits>& board,
     BoardStateT<Traits> extremal = board;
     GameContextT<Traits> ctx;
     for (int p = 0; p < Traits::kNumPlayers; ++p) {
-        const bool maximise = p == optimist;
+        // The optimist is a TEAM, not a seat: everyone on it scores its best
+        // case, everyone opposing it scores its worst. compute_duel_column sums
+        // the cross-team pairings, and each pairing's contribution is monotone
+        // in the optimist's own scores and antitone in the opponents', so the
+        // per-team extreme bounds the sum. For 1v1 are_teammates(p, optimist)
+        // is exactly (p == optimist), so this is the original computation.
+        const bool maximise = Traits::are_teammates(p, optimist);
         int16_t upper_sum = 0;
         bool lower_has_scratch = false;
         for (int r = 0; r < kNumRows; ++r) {
@@ -193,8 +199,10 @@ template <typename Traits>
 EndgameDecision endgame_decided_with_cache(
     const BoardStateT<Traits>& board,
     const EndgameExtremalColumnsT<Traits>& base, int changed_column) {
-    static_assert(Traits::kNumPlayers == 2,
-                  "the decidedness bound assumes a two-seat duel");
+    // Two TEAMS, any number of seats. Seats 0 and 1 are representatives of
+    // the two teams in both supported variants.
+    static_assert(Traits::kNumPlayers % 2 == 0,
+                  "the decidedness bound assumes two teams by seat parity");
     assert(changed_column >= 0 && changed_column < kNumColumns);
 
     const auto margin = [&](int optimist) {
@@ -209,19 +217,30 @@ EndgameDecision endgame_decided_with_cache(
 
 template <typename Traits>
 EndgameDecision endgame_decided_bound(const BoardStateT<Traits>& board) {
-    static_assert(Traits::kNumPlayers == 2,
-                  "the decidedness bound assumes a two-seat duel");
+    static_assert(Traits::kNumPlayers % 2 == 0,
+                  "the decidedness bound assumes two teams by seat parity");
 
-    // Player 0's best case. If even that loses, player 1 wins everywhere.
+    // Team 0's best case. If even that loses, team 1 wins everywhere.
     if (endgame_extremal_duel_margin<Traits>(board, 0) < 0) {
         return EndgameDecision::kPlayer1Wins;
     }
-    // Player 1's best case, read as player 0's worst case.
+    // Team 1's best case, read as team 0's worst case.
     if (endgame_extremal_duel_margin<Traits>(board, 1) > 0) {
         return EndgameDecision::kPlayer0Wins;
     }
     return EndgameDecision::kUndecided;
 }
+
+template int endgame_extremal_duel_margin<Yams2v2>(const BoardStateT<Yams2v2>&,
+                                                   int);
+template int endgame_extremal_column_points<Yams2v2>(
+    const BoardStateT<Yams2v2>&, int, int);
+template void endgame_extremal_init<Yams2v2>(const BoardStateT<Yams2v2>&,
+                                             EndgameExtremalColumnsT<Yams2v2>&);
+template EndgameDecision endgame_decided_with_cache<Yams2v2>(
+    const BoardStateT<Yams2v2>&, const EndgameExtremalColumnsT<Yams2v2>&, int);
+template EndgameDecision endgame_decided_bound<Yams2v2>(
+    const BoardStateT<Yams2v2>&);
 
 template int endgame_extremal_duel_margin<Yams1v1>(const BoardStateT<Yams1v1>&,
                                                    int);

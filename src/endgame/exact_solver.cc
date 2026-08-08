@@ -134,7 +134,6 @@ double ExactEndgameSolverT<Traits>::value_afterstate_impl(
 
     check_live_horizon(board);
 
-    if constexpr (Traits::kNumPlayers == 2) {
     if (decidedness_pruning_) {
         const EndgameDecision decision = endgame_decided_bound<Traits>(board);
         if (decision != EndgameDecision::kUndecided) {
@@ -144,7 +143,6 @@ double ExactEndgameSolverT<Traits>::value_afterstate_impl(
                 Traits::are_teammates(perspective_player, 0);
             return perspective_wins ? 1.0 : 0.0;
         }
-    }
     }
 
     GameContextT<Traits> ctx;
