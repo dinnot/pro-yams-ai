@@ -52,6 +52,7 @@
 #include <map>
 #include <numeric>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -78,15 +79,19 @@ using endgame::TargetKind;
 using endgame_tool::Json;
 
 constexpr int kMaxForwardRows = 65536;
-constexpr int kExactHorizonMax = 6;   // exact labels kept permanently below here
 
 struct Options {
     std::string checkpoint;
     std::string baseline_config;
-    std::string pool;
+    std::vector<std::string> pools;
     std::string out;
     int positions_per_horizon = 30000;
     int shell_from = 7;
+    // Horizons at or below this keep exact V* permanently. Derived from
+    // --shell-from rather than fixed, because the exact frontier moves: the
+    // K=7 pool made D_1..D_6 dense and the K=8 pools make D_7 dense too, at
+    // which point the sweep should start at 8 and hold exact through 7.
+    int exact_through = -1;   // -1 = shell_from - 1
     int shell_to = 155;
     int steps_per_round = 400;
     int batch_size = 8192;
@@ -106,13 +111,16 @@ void usage() {
         << "endgame_sweep — outward propagation over a fixed all-horizon buffer\n\n"
         << "Required:\n"
         << "  --checkpoint STEM         starting network (also seeds horizons >= shell-from)\n"
-        << "  --pool DIR                pool supplying positions and exact labels\n"
+        << "  --pool DIR                pool supplying positions and exact labels;\n"
+        << "                            repeatable, e.g. the K=7 pool plus the K=8 batches\n"
         << "  --out DIR                 new output directory\n"
         << "  --lucky-yams | --no-lucky-yams\n\n"
         << "Options:\n"
         << "  --baseline-config PATH    default checkpoint-dir/config.yaml\n"
         << "  --positions-per-horizon N buffer depth per horizon, default 30000\n"
         << "  --shell-from K            first shell to back up, default 7\n"
+        << "  --exact-through K         hold exact V* permanently at horizons <= K,\n"
+        << "                            default --shell-from minus 1\n"
         << "  --shell-to K              last shell, default 155\n"
         << "  --steps-per-round N       training steps between shells, default 400\n"
         << "  --batch-size N            default 8192\n"
@@ -135,10 +143,11 @@ Options parse_options(int argc, char** argv) {
         };
         if (arg == "--checkpoint") opt.checkpoint = next("--checkpoint");
         else if (arg == "--baseline-config") opt.baseline_config = next("--baseline-config");
-        else if (arg == "--pool") opt.pool = next("--pool");
+        else if (arg == "--pool") opt.pools.push_back(next("--pool"));
         else if (arg == "--out") opt.out = next("--out");
         else if (arg == "--positions-per-horizon") opt.positions_per_horizon = std::stoi(next("--positions-per-horizon"));
         else if (arg == "--shell-from") opt.shell_from = std::stoi(next("--shell-from"));
+        else if (arg == "--exact-through") opt.exact_through = std::stoi(next("--exact-through"));
         else if (arg == "--shell-to") opt.shell_to = std::stoi(next("--shell-to"));
         else if (arg == "--steps-per-round") opt.steps_per_round = std::stoi(next("--steps-per-round"));
         else if (arg == "--batch-size") opt.batch_size = std::stoi(next("--batch-size"));
@@ -155,12 +164,12 @@ Options parse_options(int argc, char** argv) {
         else throw std::runtime_error("unknown argument: " + arg);
     }
     opt.checkpoint = endgame_tool::normalize_checkpoint_stem(opt.checkpoint);
-    if (opt.checkpoint.empty() || opt.pool.empty() || opt.out.empty() || !opt.rule_choice_set) {
+    if (opt.checkpoint.empty() || opt.pools.empty() || opt.out.empty() || !opt.rule_choice_set) {
         throw std::runtime_error("--checkpoint, --pool, --out and a Lucky Yams rule are required");
     }
-    if (opt.shell_from <= kExactHorizonMax) {
-        throw std::runtime_error("--shell-from must be above the exact horizons (" +
-                                 std::to_string(kExactHorizonMax) + ")");
+    if (opt.exact_through < 0) opt.exact_through = opt.shell_from - 1;
+    if (opt.exact_through >= opt.shell_from) {
+        throw std::runtime_error("--exact-through must be below --shell-from");
     }
     if (opt.shell_to < opt.shell_from || opt.shell_to >= Yams1v1::kTotalCells ||
         opt.positions_per_horizon < 1 || opt.steps_per_round < 1 || opt.batch_size < 4 ||
@@ -269,23 +278,50 @@ int main(int argc, char** argv) {
         PrecomputedTables tables;
         init_precomputed_tables(tables);
 
-        const std::filesystem::path pool_dir(opt.pool);
-        const Json pool_manifest = endgame_tool::load_json(pool_dir / "pool_manifest.json");
+        // Pools merge by concatenation. Batch ids make game ids globally unique
+        // (see endgame_exact_gen), so records from different pools cannot
+        // collide; the identity checks that matter -- same baseline, same rules,
+        // same split seed -- are enforced here rather than assumed.
         std::vector<CorpusRecord> pool_records;
-        for (const Json& shard : pool_manifest.at("pool").at("shards")) {
-            CorpusShard loaded = endgame::read_corpus_shard(
-                (pool_dir / shard.at("path").get<std::string>()).string(), {});
-            pool_records.insert(pool_records.end(),
-                                std::make_move_iterator(loaded.records.begin()),
-                                std::make_move_iterator(loaded.records.end()));
+        std::string identity;
+        std::set<uint32_t> batch_ids;
+        for (const std::string& dir : opt.pools) {
+            const std::filesystem::path pool_dir(dir);
+            const Json pm = endgame_tool::load_json(pool_dir / "pool_manifest.json");
+            const std::string id =
+                pm.at("baseline").at("checkpoint_hash").at("value").get<std::string>() + "|" +
+                std::to_string(pm.at("rules").at("lucky_yams").get<bool>()) + "|" +
+                std::to_string(pm.at("seeds").at("split").get<uint64_t>()) + "|" +
+                std::to_string(pm.at("batch").at("game_seed_scheme").get<int>());
+            if (identity.empty()) identity = id;
+            else if (identity != id) {
+                throw std::runtime_error(
+                    "pool '" + dir + "' disagrees on baseline checkpoint, rules, split seed or "
+                    "seed scheme — those are baked into the games and cannot be merged");
+            }
+            const uint32_t batch = pm.at("batch").at("batch_id").get<uint32_t>();
+            if (!batch_ids.insert(batch).second) {
+                throw std::runtime_error("duplicate --batch-id " + std::to_string(batch) +
+                                         ": merged pools would share game ids");
+            }
+            size_t before = pool_records.size();
+            for (const Json& shard : pm.at("pool").at("shards")) {
+                CorpusShard loaded = endgame::read_corpus_shard(
+                    (pool_dir / shard.at("path").get<std::string>()).string(), {});
+                pool_records.insert(pool_records.end(),
+                                    std::make_move_iterator(loaded.records.begin()),
+                                    std::make_move_iterator(loaded.records.end()));
+            }
+            std::cout << "  " << dir << ": " << (pool_records.size() - before)
+                      << " records (batch " << batch << ")\n";
         }
-        std::cout << "Pool holds " << pool_records.size() << " records\n" << std::flush;
+        std::cout << "Pools hold " << pool_records.size() << " records total\n" << std::flush;
 
         std::mt19937_64 rng(opt.seed);
 
         // -------------------------------------------------------------------
         // Buffer: m positions at every horizon. Exact values below
-        // kExactHorizonMax, everything above seeded from the baseline network.
+        // opt.exact_through, everything above seeded from the baseline network.
         // A slice of the exact records is withheld entirely for scoring.
         // -------------------------------------------------------------------
         std::map<int, std::vector<Entry>> buffer;
@@ -300,18 +336,18 @@ int main(int argc, char** argv) {
                 e.perspective_player = record.perspective_player;
                 e.target = record.target;
                 e.exact = record.target_kind == TargetKind::kExact;
-                if (h <= kExactHorizonMax || h == opt.shell_from) {
+                if (h <= opt.exact_through || h == opt.shell_from) {
                     // Exact records here are either permanent labels or (at the
                     // first swept shell) the honest held-out test set.
                     if (record.target_kind == TargetKind::kExact) candidates[h].push_back(e);
-                    else if (h > kExactHorizonMax) candidates[h].push_back(e);
+                    else if (h > opt.exact_through) candidates[h].push_back(e);
                 } else {
                     candidates[h].push_back(e);
                 }
             }
             // Counterfactual children of the shell above give coverage the pool
             // does not hold directly at horizons past the exact frontier.
-            for (int h = kExactHorizonMax + 1; h <= opt.shell_to; ++h) {
+            for (int h = opt.exact_through + 1; h <= opt.shell_to; ++h) {
                 if (candidates[h].size() >= static_cast<size_t>(opt.positions_per_horizon) * 2) continue;
                 std::vector<const CorpusRecord*> parents;
                 for (const CorpusRecord& record : pool_records) {
@@ -365,7 +401,7 @@ int main(int argc, char** argv) {
                 // no reason to leave 90% of them on disk. Uniform-by-horizon
                 // sampling means a bigger slice changes diversity within the
                 // horizon, not its share of the batch.
-                const size_t cap = (h <= kExactHorizonMax)
+                const size_t cap = (h <= opt.exact_through)
                                        ? std::numeric_limits<size_t>::max()
                                        : static_cast<size_t>(opt.positions_per_horizon);
                 for (size_t i = 0; i < list.size() && buffer[h].size() < cap; ++i) {
@@ -414,7 +450,7 @@ int main(int argc, char** argv) {
         {
             std::vector<float> rows;
             for (const int h : horizons) {
-                if (h <= kExactHorizonMax) continue;
+                if (h <= opt.exact_through) continue;
                 const size_t n = buffer[h].size();
                 rows.resize(n * Yams1v1::kTensorSize);
                 parallel_for(n, opt.tensor_threads, [&](size_t i, SolverBuffers&) {
@@ -425,7 +461,7 @@ int main(int argc, char** argv) {
                                                static_cast<int>(n), cfg.input_size);
                 for (size_t i = 0; i < n; ++i) buffer[h][i].target = vals[i];
             }
-            std::cout << "Seeded horizons " << (kExactHorizonMax + 1) << ".." << opt.shell_to
+            std::cout << "Seeded horizons " << (opt.exact_through + 1) << ".." << opt.shell_to
                       << " with baseline evaluations\n" << std::flush;
         }
 
@@ -457,7 +493,13 @@ int main(int argc, char** argv) {
         report["tool"] = "endgame_sweep";
         report["git"] = endgame_tool::git_identity();
         report["input_checkpoint"] = std::filesystem::absolute(opt.checkpoint).string();
-        report["pool"] = std::filesystem::absolute(pool_dir).string();
+        {
+            Json pool_list = Json::array();
+            for (const std::string& d : opt.pools) {
+                pool_list.push_back(std::filesystem::absolute(d).string());
+            }
+            report["pools"] = std::move(pool_list);
+        }
         report["positions_per_horizon"] = opt.positions_per_horizon;
         report["buffer_positions"] = total;
         report["holdout_positions"] = hold_total;
