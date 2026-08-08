@@ -83,6 +83,28 @@ It also explains why accuracy metrics improved while strength fell: the network
 gets better at predicting its own backups, which KL against exact V* at
 D_1..D_8 does not measure once the labels past the frontier are self-referential.
 
+### The halved-recipe confound, ruled out
+
+h512 was built from six HALVED sweeps, so the erosion could in principle have
+been an artefact of the weaker recipe (15k positions, 200 steps) fitting each
+shell less completely rather than a property of iterating. One FULL-settings
+sweep (30k/150k, 400 steps, seed 1901) on top of h512, with both checkpoints in
+ONE tournament:
+
+    Sweep-h512   50.3%  [49.9,50.7]   +3 ELO [-0,+6]
+    Sweep-f512   50.0%  [49.6,50.4]   +1 ELO [-2,+5]     h2h: h512 beats f512 50.3%
+    SP10-500k    49.7%  [49.3,50.1]    0
+
+f512 finished 29996-29995 against SP10-500k -- dead even -- and lost to the
+checkpoint it was built from. The full recipe extracted nothing the halved one
+had missed. `logs/tournaments/f512_30k.json`.
+
+The D_8 honest metric predicted this before the games ran: the full pass moved
+D_8 by -0.00013, against -0.00373 for the FIRST sweep on the same line, ~30x
+less. The line was simply converged.
+
+**Erosion is a property of iterating, not of the recipe or the model width.**
+
 ### METHODOLOGICAL LESSON: never compare across tournaments
 
 Two claims made and retracted the same evening, both from cross-tournament
