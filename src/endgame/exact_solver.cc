@@ -120,6 +120,9 @@ double ExactEndgameSolverT<Traits>::value_afterstate_impl(
     int perspective_player,
     int recursion_depth) {
     assert(perspective_player >= 0 && perspective_player < Traits::kNumPlayers);
+    if (abort_flag_ != nullptr && abort_flag_->load(std::memory_order_relaxed)) {
+        throw ExactSolveAborted();
+    }
     if (is_terminal<Traits>(board)) {
         ++stats_.terminal_nodes;
         return terminal_value(board, perspective_player);

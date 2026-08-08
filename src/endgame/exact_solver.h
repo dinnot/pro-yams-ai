@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -9,6 +11,12 @@
 #include "engine/game_traits.h"
 #include "solver/precomputed_tables.h"
 #include "solver/solver.h"
+
+/// Thrown when an abort flag is raised mid-search. The partially explored root
+/// is discarded; every root already finished is unaffected.
+struct ExactSolveAborted : std::runtime_error {
+    ExactSolveAborted() : std::runtime_error("exact solve aborted") {}
+};
 
 struct ExactSolveStats {
     uint64_t live_nodes = 0;
@@ -81,6 +89,14 @@ public:
     const ExactSolveStats& stats() const { return stats_; }
     int max_live_depth() const { return max_live_depth_; }
 
+    /// Raise this from another thread to abandon the search in progress. A
+    /// depth-8 root can run for hours when decidedness pruning finds nothing to
+    /// cut, and without this the only way to stop one is to kill the process --
+    /// which throws away every root already solved, since the pool is written
+    /// at the end. Checked per node with a relaxed load, which on x86 is a
+    /// plain move.
+    void set_abort_flag(const std::atomic<bool>* flag) { abort_flag_ = flag; }
+
     // Skip the subtree below any afterstate whose winner is already forced.
     // Sound but conservative (see endgame/decided_bound.h); turning it off must
     // not change a single value, only the node counts and the wall time.
@@ -102,6 +118,7 @@ private:
     void reset_stats();
 
     int max_live_depth_;
+    const std::atomic<bool>* abort_flag_ = nullptr;
     bool decidedness_pruning_ = true;
     const PrecomputedTables* tables_;
     std::vector<SolverBuffers> buffers_by_depth_;

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <csignal>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -44,6 +45,13 @@
 #include "tools/versioned_nn_play_turn.h"
 
 namespace {
+
+// Raised by SIGTERM/SIGINT. Solvers abandon the root they are on and the run
+// writes out everything already finished, so interrupting a batch costs one
+// root rather than every hour spent on it.
+std::atomic<bool> g_abort{false};
+
+void request_abort(int) { g_abort.store(true, std::memory_order_relaxed); }
 
 using endgame::CorpusRecord;
 using endgame::CorpusShardMetadata;
@@ -628,6 +636,7 @@ std::vector<ExactTaskResult> solve_exact_tasks(
     std::vector<ExactTaskResult> results(tasks.size());
     std::atomic<size_t> next{0};
     std::atomic<bool> failed{false};
+    std::atomic<size_t> aborted_roots{0};
     std::exception_ptr worker_error;
     std::mutex worker_error_mutex;
     const int workers = std::min<int>(opt.solver_threads,
@@ -636,15 +645,24 @@ std::vector<ExactTaskResult> solve_exact_tasks(
     threads.reserve(static_cast<size_t>(workers));
     for (int worker = 0; worker < workers; ++worker) {
         threads.emplace_back([&]() {
+            ExactEndgameSolver solver(opt.max_horizon, tables);
+            solver.set_abort_flag(&g_abort);
             try {
-                ExactEndgameSolver solver(opt.max_horizon, tables);
                 while (!failed.load(std::memory_order_relaxed)) {
+                    if (g_abort.load(std::memory_order_relaxed)) break;
                     const size_t task_index = next.fetch_add(1);
                     if (task_index >= tasks.size()) break;
                     const ExactTask& task = tasks[task_index];
                     const CompletedGame& game = games[task.game_index];
-                    const ExactLiveEvaluation evaluation =
-                        solver.evaluate_live_pre_roll(task.root.board);
+                    ExactLiveEvaluation evaluation;
+                    try {
+                        evaluation = solver.evaluate_live_pre_roll(task.root.board);
+                    } catch (const ExactSolveAborted&) {
+                        // Abandon this root only. Everything already in
+                        // `results` is complete and will still be written.
+                        aborted_roots.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
                     verify_request_group(task.root, evaluation, tables);
                 if (task_index < static_cast<size_t>(opt.tensor_check_roots)) {
                     verify_tensor_group(task.root, evaluation, tables, input_width);
@@ -707,6 +725,11 @@ std::vector<ExactTaskResult> solve_exact_tasks(
     }
     for (std::thread& thread : threads) thread.join();
     if (worker_error) std::rethrow_exception(worker_error);
+    if (aborted_roots.load() > 0) {
+        std::cout << "\nABORTED: abandoned " << aborted_roots.load()
+                  << " in-flight root(s); writing everything already solved\n"
+                  << std::flush;
+    }
     return results;
 }
 
@@ -898,6 +921,11 @@ Json validate_experiment_spec(const Options& opt) {
 int main(int argc, char** argv) {
     try {
         const Options opt = parse_options(argc, argv);
+        // A single pathological depth-8 root can hold a whole batch hostage for
+        // hours. SIGTERM/SIGINT now abandon that root and write the pool with
+        // everything already solved, instead of the run being all-or-nothing.
+        std::signal(SIGTERM, request_abort);
+        std::signal(SIGINT, request_abort);
         require_full_dp_tables();
         const bool pool_mode = !opt.pool_out.empty();
         const Json experiment_spec =
