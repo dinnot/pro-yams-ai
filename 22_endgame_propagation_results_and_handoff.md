@@ -3,7 +3,7 @@
 **Written:** 2026-08-07, end of session
 **Read first.** This supersedes doc 21 §3 and §4 wherever they disagree. Doc 21 remains the
 plan of record for measurement discipline (§5) and for the corrections list (§6).
-**Nothing is running.** Machine is idle.
+**Overnight run in progress** (2026-08-07 23:38 →): K=8 exact generation, see §9.
 
 ---
 
@@ -155,6 +155,10 @@ shell-by-shell fine-tuning with one fixed buffer covering every horizon:
 drop to `--positions-per-horizon 20000` (~30.7 GiB). The tool prints the buffer size before
 materialising, so a bad configuration is visible in the first few seconds.
 
+**Use the K=8 pools from §9**: with `D_7` now dense, hold exact through 7 and start the sweep
+at 8. `--exact-through` defaults to `--shell-from` minus 1, so passing `--shell-from 8` is
+enough, and `--pool` is repeatable.
+
 ```bash
 cd /home/sorin/pro_yams_ai
 ./scripts/cpu_power.sh status          # want "normal"; the march ran at 5662 MHz
@@ -162,8 +166,11 @@ cd /home/sorin/pro_yams_ai
 nohup ./build/src/tools/endgame_sweep \
   --checkpoint checkpoints/endgame_pilot/natural_d1d6/stage_h6_best \
   --baseline-config checkpoints/mlp-256/selfplay10/config.yaml \
-  --pool artifacts/endgame_pilot/pool_k7_b0 --lucky-yams \
-  --shell-from 7 --shell-to 155 --positions-per-horizon 30000 \
+  --pool artifacts/endgame_pilot/pool_k7_b0 \
+  --pool artifacts/endgame_pilot/pool_k8_b1 \
+  --pool artifacts/endgame_pilot/pool_k8_b2 \
+  --pool artifacts/endgame_pilot/pool_k8_b3 \
+  --lucky-yams --shell-from 8 --shell-to 155 --positions-per-horizon 30000 \
   --steps-per-round 400 --batch-size 8192 --learning-rate 0.0001 \
   --eval-every-shells 10 --tensor-threads 24 --seed 1701 \
   --out checkpoints/endgame_pilot/sweep_full > artifacts/endgame_pilot/sweep_full.log 2>&1 &
@@ -228,6 +235,36 @@ endgame_shell_eval       per-shell MAE vs exact for many checkpoints, fast
 endgame_midgame_calibration  V^pi calibration past the frontier, rollout-based, debiased
 scripts/cpu_power.sh     night/normal clock cap
 ```
+
+---
+
+## 9. Overnight K=8 generation (2026-08-07 23:38 →)
+
+Extends the exact frontier. Each game solves one depth-8 root, which yields **one `D_8` label
+and ~19 counterfactual `D_7` children** — the second is the structurally important half, because
+`D_7` was on-policy-only and that is exactly why phase 2 had to start there.
+
+```text
+batch 1   artifacts/endgame_pilot/pool_k8_b1/   2,500 games | 2.62 h | 55.7 core-hours
+          255,283 records | D_6 47,497 | D_7 47,367 | D_8 2,500
+batches 2,3 follow; batch 4 will not start (the runner stops 15 min before the 8h mark)
+runner    artifacts/endgame_pilot/gen_k8.sh, log gen_k8.log
+```
+
+Expected total: **~7,500 `D_8` and ~142,000 `D_7`**, taking `D_7` from 64,000 on-policy records
+to ~206,000 at roughly 69% counterfactual.
+
+**Cost, measured: 80.2 solver core-seconds per game at the 3.0 GHz night cap.** The depth-8
+benchmark predicted 43.7 — an 83% underestimate — because it sampled 12 roots from a distribution
+whose maximum was 183 s. With that tail the mean is set by rare expensive roots and a dozen
+samples cannot see them. **Budget deep-solve work from a large sample or from total elapsed time,
+never from a small-sample mean.** The same tail is why each batch ends with ~21 threads idle
+while a handful of roots finish alone, and therefore why batches should be large rather than
+small.
+
+`D_9` is not viable: ~552 core-seconds per root puts ~1,000 roots in an entire night.
+
+---
 
 Test suites green at 16/16 as of this commit. `endgame_generator_integration` covers
 pool→prep→train, merge determinism, and thread-count independence.
