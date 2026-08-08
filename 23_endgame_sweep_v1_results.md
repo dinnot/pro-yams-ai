@@ -39,6 +39,74 @@ This is now the third route to the same wall:
 | Phase 2, shell-by-shell march | -14 (confirmed -11 [-14,-7]) |
 | Sweep v1, all-horizon buffer | +1 [-2,+4] |
 
+## FINAL RESULT (2026-08-08): one sweep is the whole product
+
+550k-game mega tournament, 11 participants, 10k games/matchup, 100k games
+behind every number. `logs/tournaments/mega_10000.json`,
+`artifacts/endgame_pilot/mega_tournament_report.txt`.
+
+    #  Bot                Win%        95% CI      ELO vs SP10-500k
+    1  Sweep-v1          50.7%   [50.4,51.1]      +3  [ +0, +6] *
+    2  Sweep-v2s3        50.6%   [50.3,50.9]      +2  [ -0, +5]
+    3  Sweep-h512        50.4%   [50.1,50.7]      +1  [ -2, +4]
+    4  Sweep-v3s3        50.3%   [50.0,50.6]      +1  [ -2, +4]
+    5  SP10-500k         50.2%   [49.9,50.5]       0
+    6  Sweep-h256        50.2%   [49.9,50.5]      -0  [ -3, +3]
+    7  Sweep-h256b       50.0%   [49.7,50.3]      -1  [ -4, +2]
+    8  Sweep-h512b       49.9%   [49.6,50.2]      -2  [ -5, +1]
+    9  RunB-800k         49.9%   [49.6,50.2]      -2  [ -5, +1]
+    10 SP10-200k         49.1%   [48.8,49.4]      -7  [-10, -4] *
+    11 March-D155        48.6%   [48.3,48.9]     -10  [-13, -7] *
+
+**Only Sweep-v1 separates from the baseline, and only barely.** The 256 line
+decays monotonically with more sweeping -- five points in exact rank order,
+Spearman rho = -1, p ~ 0.017:
+
+    sweeps    1       4       7      13      25
+    win%    50.75%  50.58%  50.30%  50.21%  50.02%     (SP10-500k = 50.22%)
+
+By 25 sweeps it is BELOW where it started. Sweep-h256 (13) loses head-to-head
+to Sweep-v1 (1) at 48.83%, significant on its own with no modelling.
+
+**Capacity does not help.** Both lines gained the same from their first pass:
+
+    mlp-256   SP10-500k 50.22% -> Sweep-v1   50.75%   +0.53pp
+    mlp-512   RunB-800k 49.92% -> Sweep-h512 50.40%   +0.48pp
+
+**Mechanism.** Each pass re-derives labels from a value function that has
+drifted further from any outcome-grounded anchor, so the exact truth at
+D_1..D_7 is progressively diluted by 148 shells of recycled opinion. That is
+the fitted-value-iteration drift flagged in the "outcome grounding" section
+below and deliberately deferred. It is now the load-bearing open problem.
+
+It also explains why accuracy metrics improved while strength fell: the network
+gets better at predicting its own backups, which KL against exact V* at
+D_1..D_8 does not measure once the labels past the frontier are self-referential.
+
+### METHODOLOGICAL LESSON: never compare across tournaments
+
+Two claims made and retracted the same evening, both from cross-tournament
+arithmetic:
+
+1. "+11 ELO on the mlp-512 line" -- actually ~+3. Computed by comparing RunB
+   and h512 to SP10-500k in two SEPARATE tournaments. RunB matches up unusually
+   badly against SP10-500k specifically (48.8% h2h vs 49.9% against the field),
+   so anchoring to that one pairing inflated the apparent gap.
+2. "The sweep has a fixed point at ~50.2%" -- an artifact of two 30k pairings
+   landing on 50.27/50.28. At 100k games each the lines keep their relative
+   order and simply shift up ~0.5pp.
+
+Head-to-head against a FIXED reference is stable across tournaments (Sweep-v1
+scored 50.28% twice). Differences INFERRED through a shared third party are
+not. Put both checkpoints in one tournament.
+
+### Scale check
+
+SP10-200k at -7 ELO means 300k additional self-play steps bought ~7 ELO, so the
+entire sweep program lives inside a band narrower than the tail of the original
+training run. March-D155 last at -10 while holding the best endgame KL in the
+field -- the standing proof that endgame accuracy is not strength.
+
 ## UPDATE: three more chained sweeps added nothing (2026-08-08)
 
 `sweep_v2_chain.sh` ran three further full sweeps from sweep v1, each with a
