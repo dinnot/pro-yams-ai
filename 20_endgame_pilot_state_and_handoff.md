@@ -84,6 +84,7 @@ throughput-bound work (tournaments especially):
 ```bash
 ./scripts/cpu_power.sh status     # what is the cap right now?
 ./scripts/cpu_power.sh normal     # restore the 5662 MHz hardware maximum
+./scripts/cpu_power.sh mid        # 4.3 GHz, long jobs while the room is in use
 ./scripts/cpu_power.sh night      # 3.0 GHz, for long unattended jobs
 ```
 

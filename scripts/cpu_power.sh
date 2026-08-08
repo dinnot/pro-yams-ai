@@ -8,9 +8,15 @@
 # unattended jobs, `normal` for anything throughput-bound (tournaments!).
 #
 #   ./scripts/cpu_power.sh night     # cap every core at 3.0 GHz (quiet)
+#   ./scripts/cpu_power.sh mid       # 4.3 GHz — long jobs while the room is in use
 #   ./scripts/cpu_power.sh normal    # restore the hardware maximum (5.66 GHz)
 #   ./scripts/cpu_power.sh status    # show the current cap, clocks and temp
 #   ./scripts/cpu_power.sh 2000      # arbitrary cap, in MHz
+#
+# `mid` is the midpoint in FREQUENCY, not in noise. Package power goes roughly
+# as f*V^2 and voltage climbs with frequency, so 4.3 GHz lands somewhere near
+# half the power of full boost rather than half the fan speed. If it is still
+# too loud, step down by hand — the bare-MHz form takes any value.
 #
 # The cap is written to scaling_max_freq and does NOT survive a reboot.
 # Re-runs itself under sudo when a change is requested.
@@ -20,6 +26,7 @@ set -uo pipefail
 
 CPUFREQ_GLOB=(/sys/devices/system/cpu/cpu*/cpufreq)
 NIGHT_MHZ=3000
+MID_MHZ=4300
 
 if [[ ! -d "${CPUFREQ_GLOB[0]}" ]]; then
   echo "error: no cpufreq interface under /sys/devices/system/cpu — nothing to do" >&2
@@ -56,6 +63,8 @@ show_status() {
       echo "mode     : normal (uncapped)"
     elif (( caps == NIGHT_MHZ * 1000 )); then
       echo "mode     : night"
+    elif (( caps == MID_MHZ * 1000 )); then
+      echo "mode     : mid"
     else
       echo "mode     : custom"
     fi
@@ -90,6 +99,10 @@ case "$MODE" in
     TARGET_KHZ=$(( NIGHT_MHZ * 1000 ))
     LABEL="night"
     ;;
+  mid|medium|half)
+    TARGET_KHZ=$(( MID_MHZ * 1000 ))
+    LABEL="mid"
+    ;;
   normal|max|default|restore)
     TARGET_KHZ=$HW_MAX_KHZ
     LABEL="normal"
@@ -104,11 +117,13 @@ case "$MODE" in
     fi
     ;;
   -h|--help|help)
-    sed -n '2,19p' "$0"
+    # Print the header block by its delimiters, not by line numbers, so editing
+    # the header cannot silently truncate the help.
+    sed -n '2,/^# ====/p' "$0" | sed '$d'
     exit 0
     ;;
   *)
-    echo "usage: $0 [night|normal|status|<MHz>]" >&2
+    echo "usage: $0 [night|mid|normal|status|<MHz>]" >&2
     exit 1
     ;;
 esac
