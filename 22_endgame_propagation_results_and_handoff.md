@@ -3,7 +3,7 @@
 **Written:** 2026-08-07, end of session
 **Read first.** This supersedes doc 21 §3 and §4 wherever they disagree. Doc 21 remains the
 plan of record for measurement discipline (§5) and for the corrections list (§6).
-**Overnight run in progress** (2026-08-07 23:38 →): K=8 exact generation, see §9.
+**Nothing is running.** The overnight K=8 generation completed — see §9.
 
 ---
 
@@ -238,29 +238,50 @@ scripts/cpu_power.sh     night/normal clock cap
 
 ---
 
-## 9. Overnight K=8 generation (2026-08-07 23:38 →)
+## 9. K=8 generation — done 2026-08-08 09:20
 
-Extends the exact frontier. Each game solves one depth-8 root, which yields **one `D_8` label
-and ~19 counterfactual `D_7` children** — the second is the structurally important half, because
+Extended the exact frontier. Each game solves one depth-8 root, yielding **one `D_8` label and
+~19 counterfactual `D_7` children** — the second is the structurally important half, because
 `D_7` was on-policy-only and that is exactly why phase 2 had to start there.
 
 ```text
-batch 1   artifacts/endgame_pilot/pool_k8_b1/   2,500 games | 2.62 h | 55.7 core-hours
-          255,283 records | D_6 47,497 | D_7 47,367 | D_8 2,500
-batches 2,3 follow; batch 4 will not start (the runner stops 15 min before the 8h mark)
-runner    artifacts/endgame_pilot/gen_k8.sh, log gen_k8.log
+pool             games    wall   core-h   D_7 / D_8
+pool_k8_b1       2,500   2.62h    55.7   47,367 / 2,500
+pool_k8_b2       2,500   2.81h    58.7   47,308 / 2,500
+pool_k8_b3       2,500   4.26h    65.3   47,565 / 2,500
 ```
 
-Expected total: **~7,500 `D_8` and ~142,000 `D_7`**, taking `D_7` from 64,000 on-policy records
-to ~206,000 at roughly 69% counterfactual.
+### Exact `V*` records now on disk, all pools
 
-**Cost, measured: 80.2 solver core-seconds per game at the 3.0 GHz night cap.** The depth-8
-benchmark predicted 43.7 — an 83% underestimate — because it sampled 12 roots from a distribution
-whose maximum was 183 s. With that tail the mean is set by rare expensive roots and a dozen
-samples cannot see them. **Budget deep-solve work from a large sample or from total elapsed time,
-never from a small-sample mean.** The same tail is why each batch ends with ~21 threads idle
-while a handful of roots finish alone, and therefore why batches should be large rather than
-small.
+```text
+  D_1      346,714      D_5    1,055,441
+  D_2      737,703      D_6    1,355,345
+  D_3      738,884      D_7      206,240   <- was 64,000, on-policy only
+  D_4    1,052,122      D_8        7,500   <- new
+                      TOTAL    5,499,949
+```
+
+**`D_7` is now a proper exact shell** — 206,240 records, ~69% counterfactual — so the sweep
+should hold exact through 7 and start at 8. **`D_8` is a verification set, not a training
+shell**: 7,500 records is the first ground truth past the old frontier, which lets a backed-up
+`D_8` value be checked against truth instead of against a move statistic that cannot tell
+correction from corruption.
+
+### Two cost lessons
+
+**Solve cost: 80–85 core-seconds per game at the 3.0 GHz night cap.** The depth-8 benchmark
+predicted 43.7 — an 83% underestimate — because it sampled 12 roots from a distribution whose
+maximum was 183 s. With that tail the mean is set by rare expensive roots and a dozen samples
+cannot see them. **Budget deep-solve work from a large sample or from elapsed time, never from
+a small-sample mean.**
+
+**A single root can cost hours.** Batch 3 took 4.26h wall against 65.3 core-hours; fully
+parallel that is 2.97h, so one root held a core for ~1.3h alone while 21 sat idle. It finished
+correctly — the search is finite — but nothing bounds it. `endgame_exact_gen` now handles
+SIGTERM/SIGINT by abandoning the root in flight and writing everything already solved
+(`2f09094`), so an interrupt costs one root rather than a batch. **The real fix is still open:
+a per-root node or time budget so pathological roots are skipped automatically, with the
+manifest recording which, so the corpus does not silently acquire a hole.**
 
 `D_9` is not viable: ~552 core-seconds per root puts ~1,000 roots in an entire night.
 
