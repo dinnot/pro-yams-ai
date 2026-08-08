@@ -16,10 +16,14 @@
 // horizon the network can quietly forget, because none is ever absent from the
 // gradient.
 //
-//   horizons 1..6    exact V*, permanent. Ground truth, never overwritten --
-//                    a backup there would be strictly worse, and these are the
-//                    anchor the whole propagation pulls from.
-//   horizons 7..155  seeded with the BASELINE network's own evaluation, so
+// The split is set by --exact-through (default --shell-from minus 1), NOT
+// fixed at 6. With the K=8 pools making D_7 dense, the run of record uses
+// --shell-from 8 --exact-through 7:
+//
+//   horizons <= exact_through   exact V*, permanent. Ground truth, never
+//                    overwritten -- a backup there would be strictly worse,
+//                    and these are the anchor the propagation pulls from.
+//   horizons above   seeded with the BASELINE network's own evaluation, so
 //                    unvisited horizons are pinned to known-good behaviour
 //                    rather than left free, then replaced shell by shell with
 //                    1 - PreRollExpectimax(V, next turn) as the sweep reaches
@@ -30,10 +34,14 @@
 // resampled every position 149 times over and chased a distribution that moved
 // underneath it.
 //
-// VALIDATION. A held-out slice of the exact records at D_1..D_7 is kept out of
-// the buffer entirely and scored throughout. D_7 is the interesting one: it is
-// trained on backups, never on its exact values, so its exact labels are an
-// honest test of whether a backed-up target teaches the truth.
+// VALIDATION. A held-out slice of every exact-labelled horizon is kept out of
+// the buffer entirely and scored throughout. Read it carefully: horizons at or
+// below exact_through are TRAINED on their exact labels, so their held-out MAE
+// measures ordinary supervised generalisation and says nothing about the
+// backup. The honest test of whether 1 - PreRollExpectimax teaches the truth is
+// the FIRST SWEPT horizon (exact_through + 1) -- the deepest one that still has
+// exact records to score against but is trained only on backed-up labels. With
+// --shell-from 8 that is D_8, and it is the only such horizon.
 //
 // ONE SWEEP. Labels below the frontier go stale as V improves, so a second
 // sweep would refresh them. That is deliberately out of scope until a
@@ -44,9 +52,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <csignal>
 #include <cstring>
 #include <limits>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -86,6 +96,8 @@ struct Options {
     std::vector<std::string> pools;
     std::string out;
     int positions_per_horizon = 30000;
+    // Separate, larger cap for the exact-labelled horizons. 0 = unlimited.
+    int exact_cap = 150000;
     int shell_from = 7;
     // Horizons at or below this keep exact V* permanently. Derived from
     // --shell-from rather than fixed, because the exact frontier moves: the
@@ -118,6 +130,8 @@ void usage() {
         << "Options:\n"
         << "  --baseline-config PATH    default checkpoint-dir/config.yaml\n"
         << "  --positions-per-horizon N buffer depth per horizon, default 30000\n"
+        << "  --exact-cap N             buffer depth for exact horizons, default 150000;\n"
+        << "                            0 = take every exact record (needs ~20 GiB more)\n"
         << "  --shell-from K            first shell to back up, default 7\n"
         << "  --exact-through K         hold exact V* permanently at horizons <= K,\n"
         << "                            default --shell-from minus 1\n"
@@ -130,7 +144,12 @@ void usage() {
         << "  --backup-chunk N          positions per backup batch, default 1024\n"
         << "  --tensor-threads N        materialisation/backup workers\n"
         << "  --seed N                  default 1701\n"
-        << "  --resume                  continue from the deepest shell_<k> in --out\n";
+        << "  --resume                  continue from the deepest shell_<k> in --out,\n"
+        << "                            restoring swept labels from labels.bin. Pass the\n"
+        << "                            SAME pools, seed and shape options: the buffer is\n"
+        << "                            fingerprinted and a mismatch is refused.\n\n"
+        << "SIGINT/SIGTERM stop the sweep at the next shell boundary, so the checkpoint\n"
+        << "and labels on disk always describe one completed shell.\n";
 }
 
 Options parse_options(int argc, char** argv) {
@@ -146,6 +165,7 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--pool") opt.pools.push_back(next("--pool"));
         else if (arg == "--out") opt.out = next("--out");
         else if (arg == "--positions-per-horizon") opt.positions_per_horizon = std::stoi(next("--positions-per-horizon"));
+        else if (arg == "--exact-cap") opt.exact_cap = std::stoi(next("--exact-cap"));
         else if (arg == "--shell-from") opt.shell_from = std::stoi(next("--shell-from"));
         else if (arg == "--exact-through") opt.exact_through = std::stoi(next("--exact-through"));
         else if (arg == "--shell-to") opt.shell_to = std::stoi(next("--shell-to"));
@@ -239,6 +259,137 @@ std::vector<float> forward_rows(ProYamsNet& net, torch::Device device,
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// Label persistence. The buffer's POSITIONS are rebuilt deterministically from
+// the pools on every start, but its TARGETS are the sweep's entire product:
+// each shell replaces one horizon's labels in place. Losing them means every
+// already-swept horizon silently reverts to the baseline's opinion, and since
+// every batch spans all horizons, resuming would then drag the network back
+// toward the baseline -- worse than not resuming at all.
+//
+// So the labels are written after every shell. The positions are NOT stored:
+// they are a pure function of the pools, the seed and the shape options, and
+// re-encoding them costs seconds. What is stored is a fingerprint of exactly
+// those inputs, so a resume with a different seed or a changed pool set is
+// refused rather than silently pairing labels with the wrong positions.
+// ---------------------------------------------------------------------------
+// Set by SIGINT/SIGTERM. The sweep stops at the next shell boundary rather
+// than mid-shell, so the labels and the checkpoint on disk always describe the
+// same completed shell and --resume picks up cleanly.
+std::atomic<bool> g_stop{false};
+void request_stop(int) { g_stop.store(true, std::memory_order_relaxed); }
+
+constexpr uint64_t kLabelMagic = 0x594d53574c424c31ULL;  // "YMSWLBL1"
+
+struct LabelFile {
+    uint64_t magic = kLabelMagic;
+    uint64_t fingerprint = 0;
+    uint64_t horizon_count = 0;
+    uint64_t total = 0;
+};
+
+// Hashes everything that changes which positions land in the buffer, in which
+// order. Deliberately includes the pool identity string (baseline hash, rules,
+// split seed, seed scheme) and the batch ids, so swapping a pool for a
+// different one of the same size cannot go unnoticed.
+uint64_t buffer_fingerprint(const Options& opt, const std::string& pool_identity,
+                            const std::set<uint32_t>& batch_ids, int input_size) {
+    // FNV-1a over the option bytes; a hash collision here would need a
+    // deliberate effort and the per-horizon counts are checked separately.
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&h](const void* data, size_t bytes) {
+        const auto* p = static_cast<const unsigned char*>(data);
+        for (size_t i = 0; i < bytes; ++i) { h ^= p[i]; h *= 1099511628211ULL; }
+    };
+    auto mix_i = [&mix](int64_t v) { mix(&v, sizeof(v)); };
+    mix(pool_identity.data(), pool_identity.size());
+    for (const uint32_t b : batch_ids) mix(&b, sizeof(b));
+    mix_i(opt.positions_per_horizon);
+    mix_i(opt.exact_cap);
+    mix_i(opt.shell_from);
+    mix_i(opt.exact_through);
+    mix_i(opt.shell_to);
+    mix_i(input_size);
+    mix(&opt.seed, sizeof(opt.seed));
+    mix(&opt.holdout_fraction, sizeof(opt.holdout_fraction));
+    mix_i(opt.lucky_yams ? 1 : 0);
+    return h;
+}
+
+void write_labels(const std::filesystem::path& path, uint64_t fingerprint,
+                  const std::vector<int>& horizons,
+                  const std::map<int, std::vector<Entry>>& buffer) {
+    LabelFile header;
+    header.fingerprint = fingerprint;
+    header.horizon_count = horizons.size();
+    header.total = 0;
+    for (const int h : horizons) header.total += buffer.at(h).size();
+
+    const std::filesystem::path tmp = path.string() + ".tmp";
+    {
+        std::ofstream os(tmp, std::ios::binary | std::ios::trunc);
+        if (!os) throw std::runtime_error("cannot write " + tmp.string());
+        os.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        for (const int h : horizons) {
+            const int32_t key = h;
+            const uint64_t n = buffer.at(h).size();
+            os.write(reinterpret_cast<const char*>(&key), sizeof(key));
+            os.write(reinterpret_cast<const char*>(&n), sizeof(n));
+        }
+        // Targets in horizon order, matching the `offset` layout of `states`.
+        for (const int h : horizons) {
+            std::vector<double> targets;
+            targets.reserve(buffer.at(h).size());
+            for (const Entry& e : buffer.at(h)) targets.push_back(e.target);
+            os.write(reinterpret_cast<const char*>(targets.data()),
+                     static_cast<std::streamsize>(targets.size() * sizeof(double)));
+        }
+        if (!os) throw std::runtime_error("short write to " + tmp.string());
+    }
+    // Rename last: a crash mid-write leaves the previous shell's labels intact
+    // rather than a truncated file that would fail the resume outright.
+    std::filesystem::rename(tmp, path);
+}
+
+void read_labels(const std::filesystem::path& path, uint64_t fingerprint,
+                 const std::vector<int>& horizons,
+                 std::map<int, std::vector<Entry>>& buffer) {
+    std::ifstream is(path, std::ios::binary);
+    if (!is) throw std::runtime_error("cannot read " + path.string());
+    LabelFile header;
+    is.read(reinterpret_cast<char*>(&header), sizeof(header));
+    if (!is || header.magic != kLabelMagic) {
+        throw std::runtime_error(path.string() + " is not a sweep label file");
+    }
+    if (header.fingerprint != fingerprint) {
+        throw std::runtime_error(
+            "label file was written for a different buffer (seed, pools, "
+            "positions-per-horizon, shell range or holdout fraction changed) — "
+            "resume with the ORIGINAL arguments, or start a fresh --out");
+    }
+    if (header.horizon_count != horizons.size()) {
+        throw std::runtime_error("label file has " + std::to_string(header.horizon_count) +
+                                 " horizons, buffer has " + std::to_string(horizons.size()));
+    }
+    for (const int h : horizons) {
+        int32_t key = 0; uint64_t n = 0;
+        is.read(reinterpret_cast<char*>(&key), sizeof(key));
+        is.read(reinterpret_cast<char*>(&n), sizeof(n));
+        if (!is || key != h || n != buffer.at(h).size()) {
+            throw std::runtime_error(
+                "label file disagrees on horizon layout at D_" + std::to_string(h) +
+                " — the buffer is not the one those labels belong to");
+        }
+    }
+    for (const int h : horizons) {
+        std::vector<double> targets(buffer.at(h).size());
+        is.read(reinterpret_cast<char*>(targets.data()),
+                static_cast<std::streamsize>(targets.size() * sizeof(double)));
+        if (!is) throw std::runtime_error("label file truncated at D_" + std::to_string(h));
+        for (size_t i = 0; i < targets.size(); ++i) buffer[h][i].target = targets[i];
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -248,6 +399,8 @@ int main(int argc, char** argv) {
             no_dp != nullptr && no_dp[0] != '\0' && no_dp[0] != '0') {
             throw std::runtime_error("PRO_YAMS_NO_DP must be unset: it changes tensor features");
         }
+        std::signal(SIGINT, request_stop);
+        std::signal(SIGTERM, request_stop);
         const std::filesystem::path out(opt.out);
         if (!opt.resume && std::filesystem::exists(out) &&
             std::filesystem::directory_iterator(out) != std::filesystem::directory_iterator{}) {
@@ -316,6 +469,11 @@ int main(int argc, char** argv) {
                       << " records (batch " << batch << ")\n";
         }
         std::cout << "Pools hold " << pool_records.size() << " records total\n" << std::flush;
+
+        // Computed here, while the pool identity and batch ids are in hand, and
+        // checked on resume before any label is trusted.
+        const uint64_t fingerprint =
+            buffer_fingerprint(opt, identity, batch_ids, cfg.input_size);
 
         std::mt19937_64 rng(opt.seed);
 
@@ -396,13 +554,18 @@ int main(int argc, char** argv) {
                     else kept.push_back(e);
                 }
                 list = std::move(kept);
-                // Exact horizons take everything: those labels are ground
-                // truth and cost 51.9 solver core-hours to produce, so there is
-                // no reason to leave 90% of them on disk. Uniform-by-horizon
-                // sampling means a bigger slice changes diversity within the
-                // horizon, not its share of the batch.
+                // Exact horizons get their own, larger cap: those labels are
+                // ground truth and cost 51.9 solver core-hours, so they are
+                // worth over-representing. But NOT without limit -- taking all
+                // of them means 5.5M positions and 20 GiB for horizons that
+                // uniform-by-horizon sampling gives 4.5% of the gradient, which
+                // at --shell-to 155 is most of the memory for almost none of
+                // the training signal. --exact-cap 0 restores take-everything.
+                const size_t exact_cap = opt.exact_cap > 0
+                                             ? static_cast<size_t>(opt.exact_cap)
+                                             : std::numeric_limits<size_t>::max();
                 const size_t cap = (h <= opt.exact_through)
-                                       ? std::numeric_limits<size_t>::max()
+                                       ? exact_cap
                                        : static_cast<size_t>(opt.positions_per_horizon);
                 for (size_t i = 0; i < list.size() && buffer[h].size() < cap; ++i) {
                     buffer[h].push_back(list[i]);
@@ -423,7 +586,21 @@ int main(int argc, char** argv) {
         size_t hold_total = 0;
         for (const auto& [h, list] : holdout) hold_total += list.size();
         std::cout << "Held out for scoring: " << hold_total << " exact positions across "
-                  << holdout.size() << " horizons\n" << std::flush;
+                  << holdout.size() << " horizons\n";
+        // Spelled out because the two kinds of held-out horizon mean completely
+        // different things and are trivial to conflate: only the swept ones
+        // test the backup target.
+        {
+            std::string trained, tested;
+            for (const auto& [h, list] : holdout) {
+                ((h <= opt.exact_through) ? trained : tested)
+                    += " D_" + std::to_string(h);
+            }
+            std::cout << "  trained on exact labels (supervised generalisation only):"
+                      << (trained.empty() ? " none" : trained) << "\n"
+                      << "  trained on backups only (HONEST TEST of the backup target):"
+                      << (tested.empty() ? " none" : tested) << "\n" << std::flush;
+        }
 
         // Materialise once. The position set never changes.
         std::vector<int> horizons;
@@ -505,11 +682,14 @@ int main(int argc, char** argv) {
         report["holdout_positions"] = hold_total;
         report["initial_holdout_mae"] = score_holdout();
         report["shells"] = Json::array();
+        report["resumed_at"] = Json::array();
+        report["buffer_fingerprint"] = fingerprint;
 
         std::vector<float> batch_states(static_cast<size_t>(opt.batch_size) * cfg.input_size);
         std::vector<double> batch_targets(static_cast<size_t>(opt.batch_size));
         std::uniform_int_distribution<size_t> pick_h(0, horizons.size() - 1);
 
+        const std::filesystem::path labels_path = out / "labels.bin";
         int start_shell = opt.shell_from;
         if (opt.resume) {
             int deepest = -1;
@@ -520,18 +700,47 @@ int main(int argc, char** argv) {
                 }
             }
             if (deepest >= 0) {
+                // Labels first: if they cannot be restored the run must stop.
+                // Continuing without them would train every already-swept
+                // horizon back toward the baseline, which is strictly worse
+                // than starting over.
+                if (!std::filesystem::exists(labels_path)) {
+                    throw std::runtime_error(
+                        "found shell_" + std::to_string(deepest) + ".model but no labels.bin — "
+                        "the swept labels are unrecoverable, so resuming would undo the sweep. "
+                        "Start a fresh --out.");
+                }
+                read_labels(labels_path, fingerprint, horizons, buffer);
                 int s = 0; double t = 0.0, ep = 0.0;
                 student.load_checkpoint((out / ("shell_" + std::to_string(deepest))).string(),
                                         s, t, ep, true);
                 start_shell = deepest + 1;
-                std::cout << "Resuming at D_" << start_shell << "\n";
-                // Labels for already-swept shells are gone with the process, so
-                // re-derive them: without this those horizons would fall back to
-                // baseline values and undo the sweep so far.
-                for (int h = opt.shell_from; h < start_shell; ++h) {
-                    std::cout << "  rebuilding labels for D_" << h << "\r" << std::flush;
+                std::cout << "Resuming at D_" << start_shell << ": restored weights from shell_"
+                          << deepest << " and " << total << " labels\n";
+                // Prior shells' rows stay in the report; anything at or past the
+                // restart point is about to be recomputed and would otherwise
+                // appear twice.
+                if (std::filesystem::exists(out / "sweep_report.json")) {
+                    const Json prior = endgame_tool::load_json(out / "sweep_report.json");
+                    if (prior.contains("shells")) {
+                        for (const Json& row : prior.at("shells")) {
+                            if (row.at("shell").get<int>() < start_shell) {
+                                report["shells"].push_back(row);
+                            }
+                        }
+                    }
+                    if (prior.contains("initial_holdout_mae")) {
+                        report["initial_holdout_mae"] = prior.at("initial_holdout_mae");
+                    }
+                    report["resumed_at"].push_back(start_shell);
                 }
-                std::cout << "\n";
+                std::cout << "Held-out exact MAE at restart: ";
+                Json restart = score_holdout();
+                double sum = 0.0; int n = 0;
+                for (auto it = restart.begin(); it != restart.end(); ++it) {
+                    sum += it.value().at("mae").get<double>(); ++n;
+                }
+                std::cout << std::fixed << std::setprecision(5) << (sum / n) << "\n" << std::flush;
             }
         }
 
@@ -610,11 +819,17 @@ int main(int argc, char** argv) {
             // Training round. Every batch spans all horizons -- this is the
             // whole point, and the reason the previous approach drifted.
             double last_loss = 0.0;
+            // Seeded per shell rather than carried across the loop, so a
+            // resumed run draws the same batches an uninterrupted one would.
+            // Without this, resuming silently changes the training stream from
+            // that point on and the two runs are no longer comparable.
+            std::mt19937_64 batch_rng(opt.seed * 0x9E3779B97F4A7C15ULL +
+                                      static_cast<uint64_t>(shell));
             for (int s = 1; s <= opt.steps_per_round; ++s) {
                 for (int i = 0; i < opt.batch_size; ++i) {
-                    const int h = horizons[pick_h(rng)];
+                    const int h = horizons[pick_h(batch_rng)];
                     const std::vector<Entry>& list = buffer[h];
-                    const size_t idx = rng() % list.size();
+                    const size_t idx = batch_rng() % list.size();
                     std::memcpy(batch_states.data() + static_cast<size_t>(i) * cfg.input_size,
                                 states.data() + (offset[h] + idx) * cfg.input_size,
                                 static_cast<size_t>(cfg.input_size) * sizeof(float));
@@ -645,9 +860,23 @@ int main(int argc, char** argv) {
             report["shells"].push_back(std::move(entry));
 
             student.wait_until_step_complete();
+            // Labels BEFORE the checkpoint, deliberately. A crash in between
+            // then leaves labels one shell ahead of the weights, and the resume
+            // re-backs-up that shell from the same teacher and gets the same
+            // answer -- idempotent. The reverse order would leave a shell whose
+            // backup is lost for good while the sweep marches past it.
+            write_labels(labels_path, fingerprint, horizons, buffer);
             student.save_checkpoint((out / ("shell_" + std::to_string(shell))).string(),
                                     0, 0.0, 0.0);
             endgame_tool::write_json_atomic(out / "sweep_report.json", report);
+
+            if (g_stop.load(std::memory_order_relaxed)) {
+                std::cout << "\nStopped after D_" << shell << " on signal. Resume with the same "
+                          << "arguments plus --resume.\n";
+                report["stopped_after_shell"] = shell;
+                endgame_tool::write_json_atomic(out / "sweep_report.json", report);
+                return 0;
+            }
         }
 
         report["wall_seconds"] =

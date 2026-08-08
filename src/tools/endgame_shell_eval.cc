@@ -49,25 +49,31 @@ using endgame_tool::Json;
 struct Options {
     std::vector<std::string> checkpoints;
     std::string baseline_config;
-    std::string pool;
+    // Repeatable: the exact D_8 records live in the K=8 batches, not in the
+    // K=7 pool, so scoring D_8 -- the one horizon trained purely on backed-up
+    // labels, and therefore the only honest test of the backup target -- means
+    // merging pools the way endgame_sweep does.
+    std::vector<std::string> pools;
     std::string json_out;
     int max_per_shell = 20000;
-    int max_horizon = 7;
+    int max_horizon = 8;
     bool lucky_yams = true;
     bool rule_choice_set = false;
 };
 
 void usage() {
     std::cout
-        << "endgame_shell_eval — per-shell error against exact V*, many checkpoints\n\n"
+        << "endgame_shell_eval — per-shell KL against exact V*, many checkpoints\n"
+        << "  (table shows mean KL(V* || p); MAE is kept in --json-out)\n\n"
         << "Required:\n"
         << "  --checkpoint STEM      repeatable; evaluated in the order given\n"
-        << "  --pool DIR             pool holding exact records\n"
+        << "  --pool DIR             pool holding exact records; REPEATABLE --\n"
+        << "                         pass the K=8 batches too to score D_8\n"
         << "  --lucky-yams | --no-lucky-yams\n\n"
         << "Options:\n"
         << "  --baseline-config PATH default first-checkpoint-dir/config.yaml\n"
         << "  --max-per-shell N      positions per shell, default 20000\n"
-        << "  --max-horizon K        deepest shell with exact labels, default 7\n"
+        << "  --max-horizon K        deepest shell with exact labels, default 8\n"
         << "  --json-out PATH        machine-readable report\n";
 }
 
@@ -83,7 +89,7 @@ Options parse_options(int argc, char** argv) {
             opt.checkpoints.push_back(endgame_tool::normalize_checkpoint_stem(next("--checkpoint")));
         }
         else if (arg == "--baseline-config") opt.baseline_config = next("--baseline-config");
-        else if (arg == "--pool") opt.pool = next("--pool");
+        else if (arg == "--pool") opt.pools.push_back(next("--pool"));
         else if (arg == "--max-per-shell") opt.max_per_shell = std::stoi(next("--max-per-shell"));
         else if (arg == "--max-horizon") opt.max_horizon = std::stoi(next("--max-horizon"));
         else if (arg == "--json-out") opt.json_out = next("--json-out");
@@ -92,7 +98,7 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "-h" || arg == "--help") { usage(); std::exit(0); }
         else throw std::runtime_error("unknown argument: " + arg);
     }
-    if (opt.checkpoints.empty() || opt.pool.empty() || !opt.rule_choice_set) {
+    if (opt.checkpoints.empty() || opt.pools.empty() || !opt.rule_choice_set) {
         throw std::runtime_error("--checkpoint, --pool and an explicit Lucky Yams rule are required");
     }
     if (opt.baseline_config.empty()) {
@@ -108,6 +114,27 @@ struct Shell {
     std::vector<uint8_t> decided;
     size_t count = 0;
 };
+
+// KL(y || p) for a Bernoulli, the natural divergence between a true win
+// probability and a predicted one. It is exactly 0 when p == y, so against
+// exact V* targets the floor is a real zero -- unlike BCE, whose floor is the
+// target's own entropy H(y) and therefore moves with corpus composition.
+//
+// MAE is the wrong functional for this question in a second way too: it is
+// linear in the error, so it treats being wrong by 0.01 near p=0.5 the same as
+// near p=0.99, when only the latter reliably flips a decision.
+double bernoulli_kl(double y, double p) {
+    // Saturated targets are the common case here (88.9% of D_1 is 0 or 1),
+    // and for those KL reduces to -log(1-p) or -log(p), which diverges if the
+    // network is confidently wrong. Clamp so one bad row cannot swamp a mean.
+    constexpr double kEps = 1e-6;
+    p = std::clamp(p, kEps, 1.0 - kEps);
+    y = std::clamp(y, 0.0, 1.0);
+    double kl = 0.0;
+    if (y > 0.0)   kl += y * std::log(y / p);
+    if (y < 1.0)   kl += (1.0 - y) * std::log((1.0 - y) / (1.0 - p));
+    return kl;
+}
 
 }  // namespace
 
@@ -134,11 +161,32 @@ int main(int argc, char** argv) {
         PrecomputedTables tables;
         init_precomputed_tables(tables);
 
-        const std::filesystem::path pool_dir(opt.pool);
-        const Json manifest = endgame_tool::load_json(pool_dir / "pool_manifest.json");
         std::map<int, Shell> shells;
         std::map<int, size_t> seen;
-        for (const Json& shard : manifest.at("pool").at("shards")) {
+        std::vector<std::pair<std::filesystem::path, Json>> shard_list;
+        // Per-horizon stride, derived from the manifests' own counts rather
+        // than fixed. A fixed stride throws away records at horizons that hold
+        // FEWER than --max-per-shell, which is exactly the case for D_8 -- the
+        // one column that tests the backup -- and needlessly widens its error
+        // bars. Counts are of all records, not just exact ones, so the stride
+        // is a slight over-estimate and the shell simply fills short.
+        std::map<int, size_t> available;
+        for (const std::string& dir : opt.pools) {
+            const std::filesystem::path pool_dir(dir);
+            const Json manifest = endgame_tool::load_json(pool_dir / "pool_manifest.json");
+            for (const Json& shard : manifest.at("pool").at("shards")) {
+                shard_list.emplace_back(pool_dir, shard);
+            }
+            for (const auto& [k, v] : manifest.at("pool").at("counts").at("by_horizon").items()) {
+                available[std::stoi(k)] += v.get<size_t>();
+            }
+        }
+        std::map<int, size_t> stride;
+        for (const auto& [h, n] : available) {
+            stride[h] = std::max<size_t>(
+                1, n / std::max(1, opt.max_per_shell));
+        }
+        for (const auto& [pool_dir, shard] : shard_list) {
             CorpusShard loaded = endgame::read_corpus_shard(
                 (pool_dir / shard.at("path").get<std::string>()).string(), {});
             for (const CorpusRecord& record : loaded.records) {
@@ -148,7 +196,7 @@ int main(int argc, char** argv) {
                 if (shell.count >= static_cast<size_t>(opt.max_per_shell)) continue;
                 // Stride rather than take-the-first, so a capped shell is a
                 // spread of the pool.
-                if (seen[record.horizon]++ % 3 != 0) continue;
+                if (seen[record.horizon]++ % stride[record.horizon] != 0) continue;
                 GameContext ctx;
                 rebuild_context_from_board<Yams1v1>(record.board, ctx);
                 std::array<float, Yams1v1::kTensorSize> full{};
@@ -168,7 +216,13 @@ int main(int argc, char** argv) {
 
         Json report;
         report["tool"] = "endgame_shell_eval";
-        report["pool"] = std::filesystem::absolute(pool_dir).string();
+        {
+            Json pool_list = Json::array();
+            for (const std::string& d : opt.pools) {
+                pool_list.push_back(std::filesystem::absolute(d).string());
+            }
+            report["pools"] = std::move(pool_list);
+        }
         report["checkpoints"] = Json::array();
 
         std::cout << "\n" << std::setw(26) << "checkpoint";
@@ -196,25 +250,33 @@ int main(int argc, char** argv) {
                 auto out = model.forward(input.to(device)).to(torch::kCPU).contiguous().view({-1});
                 const float* p = out.data_ptr<float>();
                 double mae = 0.0, mae_dec = 0.0, mae_und = 0.0;
+                double kl = 0.0, kl_dec = 0.0, kl_und = 0.0;
                 size_t n_dec = 0, n_und = 0;
                 for (size_t i = 0; i < shell.count; ++i) {
                     const double e = std::abs(static_cast<double>(p[i]) - shell.targets[i]);
+                    const double d = bernoulli_kl(shell.targets[i], p[i]);
                     mae += e;
-                    if (shell.decided[i]) { mae_dec += e; ++n_dec; } else { mae_und += e; ++n_und; }
+                    kl += d;
+                    if (shell.decided[i]) { mae_dec += e; kl_dec += d; ++n_dec; }
+                    else                  { mae_und += e; kl_und += d; ++n_und; }
                 }
                 mae /= static_cast<double>(shell.count);
+                kl  /= static_cast<double>(shell.count);
                 by_shell[std::to_string(h)] = Json{
+                    {"kl", kl},
+                    {"kl_decided", n_dec ? kl_dec / static_cast<double>(n_dec) : 0.0},
+                    {"kl_undecided", n_und ? kl_und / static_cast<double>(n_und) : 0.0},
                     {"mae", mae},
                     {"mae_decided", n_dec ? mae_dec / static_cast<double>(n_dec) : 0.0},
                     {"mae_undecided", n_und ? mae_und / static_cast<double>(n_und) : 0.0},
                     {"count", shell.count}};
-                sum += mae;
+                sum += kl;
                 ++n_shells;
-                std::cout << std::setw(9) << mae;
+                std::cout << std::setw(9) << kl;
             }
             std::cout << std::setw(10) << (sum / n_shells) << "\n" << std::flush;
             entry["by_shell"] = std::move(by_shell);
-            entry["mean_mae"] = sum / n_shells;
+            entry["mean_kl"] = sum / n_shells;
             report["checkpoints"].push_back(std::move(entry));
         }
 
