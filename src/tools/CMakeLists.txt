@@ -191,3 +191,12 @@ target_link_libraries(endgame_decided_probe PRIVATE
     ${TORCH_LIBRARIES}
 )
 target_include_directories(endgame_decided_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+# 2v2 endgame experiment: generator writes a POD position file consumed by the
+# 2v2 sweep. Both are built for Yams2v2 so the board layout is shared.
+add_executable(endgame_gen_2v2 endgame_gen_2v2.cc)
+target_link_libraries(endgame_gen_2v2 PRIVATE
+    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    ${TORCH_LIBRARIES}
+)
+target_include_directories(endgame_gen_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
