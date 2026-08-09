@@ -105,6 +105,48 @@ fell straight through and aborted, and the stage monitor never saw the sweep at
 all. The mirror of the `pgrep -f` self-match problem: `-f` matches too much,
 `-x` too little. Use `-x` for short names and bracket-trick `-f` for long ones.
 
+## Two follow-up curves, and one refuted hypothesis
+
+Both use `--backup-to` (full buffer, only the swept range varies) or
+`--exact-through` (only the anchor size varies). Same pools, seed, settings and
+network throughout each curve.
+
+**1v1 depth curve — propagation HELPS here, the opposite sign to 2v2:**
+
+    backup reaches   1v1 h2h    2v2 h2h
+    D_20             50.01%     49.45%
+    D_40             50.20%     47.18%
+    D_80 / D_120     50.24%     44.16%
+    full             50.28%     27.57%
+
+Four ordered points each, rising in 1v1 and falling steeply in 2v2. The 1v1
+steps are individually inside +/-0.57pp, but four landing in exact order is a
+pattern (p ~ 0.04). So propagation is not intrinsically harmful — it is
+beneficial in 1v1 and harmful in 2v2.
+
+**1v1 coverage curve — the gain scales with how much game the anchor covers:**
+
+    1v1 anchor    coverage    h2h       ELO
+    D_1..D_4        2.6%     49.94%    -0  [-4,+3]
+    D_1..D_6        3.8%     50.23%    +2  [-2,+6]
+    D_1..D_7        4.5%     50.28%    +3  [+0,+6]
+
+Halving the anchor removes the entire gain. Coverage governs the MAGNITUDE of
+the benefit.
+
+**But it does not explain 2v2.** The K=4 run was designed to reproduce 2v2's
+exact ratio (4/156 = 2.56% = 8/312) inside 1v1, holding everything else fixed.
+The prediction was that it would go negative. It did not — it scored -0, while
+2v2 at the same coverage scores -115. So coverage is NECESSARY to explain the
+1v1 gradient and INSUFFICIENT to explain the 2v2 collapse.
+
+What remains as a candidate is total rewrite magnitude rather than coverage:
+2v2 sweeps 304 shells to 1v1's 148, with per-shell corrections 6x larger
+(moves 0.09 vs 0.015) — roughly 12x more of the network overwritten by
+backed-up labels. That is consistent with the 2v2 depth curve, but it is
+untested, and consistency is exactly the standard that just failed for
+coverage. Treat it as a hypothesis, not a finding.
+
 ## Where this leaves the programme
 
 The 1v1 conclusion stands and is now better explained. There, one sweep helped
