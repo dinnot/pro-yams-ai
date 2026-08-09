@@ -1,4 +1,44 @@
-# The endgame sweep in 2v2 — RESULTS INVALID, see the correction at the top
+# 2v2 endgame sweep — EVERY RESULT IN THIS DOCUMENT IS RETRACTED
+
+> **FINAL RETRACTION (2026-08-09, second review).** Do not cite any number in
+> this document. Not the -115, not the -262, not the depth curve, not the step
+> curve, not the "propagation teaches 4.6x more", not the backup-quality
+> figures. All of them were measured on corpora that record games the network
+> never played.
+>
+> **The cause: a pooled-inference row-stride bug in endgame_gen_2v2.**
+> Afterstate rows are written at Yams2v2::kTensorSize (2174) but the tool built
+> its Torch view as {count, cfg.input_size} (2126), reading a contiguous block.
+> Row 0 of each batch is correct; row n is offset by 48*n floats. Measured on
+> real pooled batches: **12,431 of 12,432 rows differ** from per-row evaluation.
+>
+> So every game in every 2v2 corpus was played by a network reading corrupted
+> inputs for all but the first afterstate of each batch. The trajectories, the
+> positions sampled from them, and every tournament run against them describe a
+> pipeline that does not exist.
+>
+> Why nothing caught it: row 0 is always right, so single-row checks pass; and
+> the tensor-equivalence test compares ENCODINGS, not batched inference, so it
+> passed too. The 1v1 generator always did this correctly (view at kTensorSize,
+> then slice); the 2v2 tool grew its own copy of that function.
+>
+> **This supersedes the earlier correction below**, which attributed the
+> invalidity to missing counterfactual siblings. That was a real and separate
+> fault, also fixed — but it is not why these numbers are void. Both faults were
+> present; the stride bug alone is sufficient to void everything.
+>
+> Fixed in 7fced69 and ac3fb31: 1v1 and 2v2 now share
+> `endgame_tool::pooled_forward`, covered by an automated CTest suite that also
+> self-checks it still detects the original construction. Corpus magic bumped to
+> v3; v1 and v2 files are rejected with explanatory errors. All affected corpora
+> quarantined under artifacts/endgame_2v2/QUARANTINE/.
+>
+> **What survives:** the tooling and its correctness probes (tensor equivalence,
+> V* team algebra, backup identity, pooled inference), and the reasoning about
+> what an experiment needs — sibling coverage, game-level holdout, decision
+> diversity, fixed step budgets. Every empirical conclusion has to be re-earned
+> on a v3 corpus.
+
 
 > **CORRECTION (2026-08-09, after review).** The conclusions below are WRONG.
 > The 2v2 corpus was built differently from the 1v1 one in a way that
