@@ -20,16 +20,24 @@ the deep shells are pure cost.
 All with a FULL 311-horizon buffer; only the backup range varies. 20k games
 per tournament against the 450k self-play baseline.
 
-    backup reaches    ELO            significant
-    D_20               -4  [ -9, +1]   no - parity
-    D_40              -20  [-24,-14]   yes
-    D_100             -24  [-29,-19]   yes
-    D_120             -41  [-46,-36]   yes
-    D_311            -115  [-120,-110] yes
+    configuration                       ELO            significant
+    Supervised (exact labels, NO backup)  -7  [-12, -2]   yes
+    backup to D_20                        -4  [ -9, +1]   no - parity
+    backup to D_40                       -20  [-24,-14]   yes
+    backup to D_100                      -24  [-29,-19]   yes
+    backup to D_120                      -41  [-46,-36]   yes
+    backup to D_311                     -115  [-120,-110] yes
+    two full sweeps                     -168  [-173,-162] yes
 
 A clean dose-response: harm grows monotonically with how far the backup
 propagates. There is NO depth at which propagation helps in 2v2 — the best
 case is doing almost none of it.
+
+**And the supervised row closes the remaining door.** With ZERO propagation —
+exact V* at D_1..D_7, the baseline's own values everywhere else as retention,
+20k training steps — endgame MAE roughly halves (D_8 0.1096 -> 0.0814) and the
+network still loses 7 ELO. So it is not only propagation that fails to convert:
+the exact endgame labels themselves buy nothing in 2v2.
 
 This separates the two ingredients cleanly. The exact labels are fine: endgame
 accuracy improves 34-41% whether the backup reaches D_40 or D_311. It is the
@@ -106,7 +114,16 @@ common factor is that backed-up labels past the anchor's reach are
 self-referential, and their harm grows with the number of shells they cover.
 
 That makes outcome grounding — mixing real played results into the horizons
-past the exact frontier — the load-bearing open problem for both variants, not
-a 1v1 footnote. Deeper exact data would also help 2v2 disproportionately, but
-K=9 measured at 5.2h for 20k games and K=10 is out of reach with pruning as it
-stands.
+past the exact frontier — the load-bearing open problem for 1v1.
+
+**For 2v2 the door is structurally closed, and it is worth being precise about
+why.** 1v1's K=8 anchor covers 8/156 = 5.1% of the game. Matching that fraction
+in 312 cells needs K≈16. Exact solving costs ~7.5x per additional ply, so K=16
+is on the order of 1e7 times the compute of K=8 — and K=9 alone measured at
+5.2h for 20k games. A proportionally comparable anchor is not reachable in 2v2
+on any plausible hardware.
+
+So do not retry this on 2v2 with more compute, a bigger buffer, or more sweeps.
+The binding constraint is the ratio of exactly-solvable tail to game length, and
+2v2 is twice as long with the same reachable depth. Improving the 2v2 bot needs
+a different idea entirely — the endgame is simply too small a fraction of it.
