@@ -207,3 +207,15 @@ target_link_libraries(endgame_sweep_2v2 PRIVATE
     ${TORCH_LIBRARIES}
 )
 target_include_directories(endgame_sweep_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(tensor_equiv_2v2 tensor_equiv_2v2.cc)
+target_link_libraries(tensor_equiv_2v2 PRIVATE endgame engine solver)
+target_include_directories(tensor_equiv_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(vstar_consistency_2v2 vstar_consistency_2v2.cc)
+target_link_libraries(vstar_consistency_2v2 PRIVATE endgame engine solver)
+target_include_directories(vstar_consistency_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(backup_identity_2v2 backup_identity_2v2.cc)
+target_link_libraries(backup_identity_2v2 PRIVATE endgame engine solver)
+target_include_directories(backup_identity_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
