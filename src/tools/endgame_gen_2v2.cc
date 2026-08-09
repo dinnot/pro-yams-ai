@@ -198,8 +198,12 @@ int main(int argc, char** argv) {
         PrecomputedTables tables;
         init_precomputed_tables(tables);
 
-        std::ofstream os(opt.out, std::ios::binary | std::ios::trunc);
-        if (!os) throw std::runtime_error("cannot write " + opt.out);
+        // Write to .partial and rename only on success, so an interrupted run
+        // never leaves a file that looks loadable. A corpus is expensive and a
+        // silently-truncated one is worse than none.
+        const std::string partial = opt.out + ".partial";
+        std::ofstream os(partial, std::ios::binary | std::ios::trunc);
+        if (!os) throw std::runtime_error("cannot write " + partial);
         endgame2v2::PositionFileHeader header;
         header.exact_through = static_cast<uint32_t>(opt.exact_through);
         header.sibling_through = static_cast<uint32_t>(opt.sibling_through);
@@ -437,6 +441,8 @@ int main(int argc, char** argv) {
         os.seekp(0);
         os.write(reinterpret_cast<const char*>(&header), sizeof(header));
         os.close();
+        if (!os) throw std::runtime_error("failed to finalise " + partial);
+        std::filesystem::rename(partial, opt.out);
         std::cout << "\nWrote " << written << " positions (" << solved << " exact from "
                   << roots_solved << " complete sibling groups) to " << opt.out << "\n";
         if (solver_failures > 0) {

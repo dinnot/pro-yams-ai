@@ -149,9 +149,22 @@ struct Options {
     // the control the earlier "supervised" run claimed to be but was not: that
     // run used --backup-to 8, which still backs D_8 up once.
     bool no_backup = false;
-    // Share of each swept shell's candidate pool drawn from counterfactual
-    // siblings rather than the states the baseline actually chose. 0 disables.
-    double counterfactual_share = 0.5;
+    bool allow_incomplete = false;
+    // Share of each swept shell drawn from counterfactual siblings rather than
+    // states the baseline chose. Default matches 1v1's REALIZED mix (46.8/53.2).
+    //
+    // 1v1 never enforced a ratio -- it topped candidates up to
+    // positions_per_horizon * 2 and got 53.2% because its pool happened to hold
+    // ~27,675 on-policy against a 60,000 threshold. That RULE cannot be
+    // transplanted: 2v2's pool holds 20,000 against the same 20,000 threshold,
+    // so the identical rule yields ZERO counterfactuals, which is precisely the
+    // corpus that lost 115 ELO. Matching the realized mix is the faithful
+    // reading of "do what worked in 1v1"; matching the rule is not.
+    //
+    // The exact tail is untouched by this: there every legal sibling is
+    // retained, which is genuinely natural (~84% counterfactual in 2v2 at 6.4
+    // actions/root, ~92% in 1v1).
+    double counterfactual_share = 0.532;
     int steps_per_round = 400;
     int batch_size = 8192;
     int eval_every_shells = 10;
@@ -183,7 +196,8 @@ void usage() {
         << "                            default --shell-from minus 1\n"
         << "  --shell-to K              last shell IN THE BUFFER, default 311\n"
         << "  --counterfactual-share F  share of each swept shell drawn from sibling\n"
-        << "                            actions rather than chosen states, default 0.5\n"
+        << "                            actions rather than chosen states, default 0.532\n"
+        << "                            (1v1's realized mix; its RULE yields 0 here)\n"
         << "  --no-backup               keep exact anchors, perform zero backups\n"
         << "  --retention-only          null control: baseline labels everywhere,\n"
         << "                            no exact labels, no backups\n"
@@ -226,6 +240,7 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--backup-to") opt.backup_to = std::stoi(next("--backup-to"));
         else if (arg == "--retention-only") opt.retention_only = true;
         else if (arg == "--no-backup") opt.no_backup = true;
+        else if (arg == "--allow-incomplete-corpus") opt.allow_incomplete = true;
         else if (arg == "--counterfactual-share") opt.counterfactual_share = std::stod(next("--counterfactual-share"));
         else if (arg == "--steps-per-round") opt.steps_per_round = std::stoi(next("--steps-per-round"));
         else if (arg == "--batch-size") opt.batch_size = std::stoi(next("--batch-size"));
@@ -267,6 +282,7 @@ Options parse_options(int argc, char** argv) {
 
 struct Entry {
     uint64_t game_id = 0;
+    bool counterfactual = false;
     BoardStateT<G> board{};
     int8_t perspective_player = 0;
     double target = 0.5;
@@ -519,24 +535,29 @@ int main(int argc, char** argv) {
             if (header.magic != endgame2v2::kPositionFileMagic) {
                 throw std::runtime_error(opt.positions + " is not a 2v2 position file");
             }
-            if (header.solver_failures > 0) {
-                std::cout << "  WARNING: file records " << header.solver_failures
-                          << " failed solves; those decisions have no complete group\n";
+            if (header.solver_failures > 0 && !opt.allow_incomplete) {
+                throw std::runtime_error(
+                    opt.positions + " records " + std::to_string(header.solver_failures) +
+                    " failed solves: those decisions contributed no complete action set, so "
+                    "the ranking data is silently thinner than it looks. Regenerate, or pass "
+                    "--allow-incomplete-corpus if that is genuinely acceptable.");
             }
             if (header.total_cells != static_cast<uint32_t>(G::kTotalCells)) {
                 throw std::runtime_error("position file was written for a different board");
             }
-            // The generator patches record_count only on a clean exit, so a
-            // file from an interrupted run reads 0. Fall back to the byte
-            // count rather than silently loading nothing.
+            // Fail closed. The generator now writes .partial and renames only
+            // on success, so a zero or inconsistent record_count means the file
+            // is not what it claims. Silently falling back to the byte count
+            // would train on a truncated corpus that looks fine.
             const auto bytes = std::filesystem::file_size(opt.positions);
             const uint64_t by_size =
                 (bytes - sizeof(header)) / sizeof(endgame2v2::PositionRecord);
-            uint64_t count = header.record_count;
-            if (count == 0 || count > by_size) {
-                std::cout << "  header count " << count << " unusable; using " << by_size
-                          << " from file size\n";
-                count = by_size;
+            const uint64_t count = header.record_count;
+            if (count == 0 || count != by_size) {
+                throw std::runtime_error(
+                    opt.positions + " is incomplete: header says " + std::to_string(count) +
+                    " records, file holds " + std::to_string(by_size) +
+                    ". An interrupted generation leaves no usable corpus; regenerate.");
             }
             pool_records.reserve(static_cast<size_t>(count));
             std::vector<endgame2v2::PositionRecord> chunk(65536);
@@ -647,6 +668,7 @@ int main(int argc, char** argv) {
             // gating on the total, trim the on-policy side and top up to a
             // target counterfactual share.
             const double cf_share = std::clamp(opt.counterfactual_share, 0.0, 0.95);
+            const double cf_share_final = cf_share;
             for (int h = opt.exact_through + 1; h <= opt.shell_to; ++h) {
                 if (cf_share <= 0.0) continue;
                 const size_t want_total = static_cast<size_t>(opt.positions_per_horizon) * 2;
@@ -682,14 +704,23 @@ int main(int argc, char** argv) {
                     live.rolls_left = 2;
                     SolverBuffers scratch{};
                     solver_get_requests<G>(live, ctx, tables, scratch);
+                    // Randomise the starting index: solver_get_requests emits
+                    // actions in a deterministic order, so always taking c = 0
+                    // would sample the same slot of every action set and bake in
+                    // an ordering bias.
                     size_t from_this_parent = 0;
-                    for (int c = 0; c < scratch.request_count && added < want_cf &&
-                                    from_this_parent < per_parent; ++c) {
+                    const int rc = scratch.request_count;
+                    const int start = rc > 0 ? static_cast<int>(rng() % static_cast<uint64_t>(rc)) : 0;
+                    for (int k = 0; k < rc && added < want_cf &&
+                                    from_this_parent < per_parent; ++k) {
+                        const int c = (start + k) % rc;
                         const auto child = exact_make_canonical_afterstate<G>(
                             parent->board, ctx, scratch.requests[c]);
                         Entry e;
                         e.board = child.board;
                         e.perspective_player = child.perspective_player;
+                        e.game_id = parent->game_id;
+                        e.counterfactual = true;
                         candidates[h].push_back(e);
                         ++added;
                         ++from_this_parent;
@@ -728,8 +759,34 @@ int main(int argc, char** argv) {
                 const size_t cap = (h <= opt.exact_through)
                                        ? exact_cap
                                        : static_cast<size_t>(opt.positions_per_horizon);
-                for (size_t i = 0; i < list.size() && buffer[h].size() < cap; ++i) {
-                    buffer[h].push_back(list[i]);
+                if (h <= opt.exact_through || cf_share_final <= 0.0) {
+                    for (size_t i = 0; i < list.size() && buffer[h].size() < cap; ++i) {
+                        buffer[h].push_back(list[i]);
+                    }
+                } else {
+                    // Explicit per-origin quotas. Shuffling a 50/50 candidate
+                    // pool and taking the first N gives only an approximate
+                    // ratio; the sweep should not have a sampling-noise knob
+                    // where it means to have a design parameter.
+                    const size_t want_cf_final =
+                        static_cast<size_t>(cf_share_final * static_cast<double>(cap));
+                    size_t took_cf = 0, took_on = 0;
+                    for (const Entry& e : list) {
+                        if (buffer[h].size() >= cap) break;
+                        if (e.counterfactual) {
+                            if (took_cf >= want_cf_final) continue;
+                            ++took_cf;
+                        } else {
+                            if (took_on >= cap - want_cf_final) continue;
+                            ++took_on;
+                        }
+                        buffer[h].push_back(e);
+                    }
+                    // Backfill from whichever side had slack.
+                    for (const Entry& e : list) {
+                        if (buffer[h].size() >= cap) break;
+                        buffer[h].push_back(e);
+                    }
                 }
             }
         }
