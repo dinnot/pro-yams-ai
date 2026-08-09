@@ -1,4 +1,56 @@
-# The endgame sweep in 2v2 — it does not transfer, and why
+# The endgame sweep in 2v2 — RESULTS INVALID, see the correction at the top
+
+> **CORRECTION (2026-08-09, after review).** The conclusions below are WRONG.
+> The 2v2 corpus was built differently from the 1v1 one in a way that
+> invalidates the comparison, and the "structurally closed" verdict and its
+> K~16 argument do not follow.
+>
+> **The fault: no counterfactual action coverage.** endgame_gen_2v2 records
+> only the afterstate the baseline actually selected (one per turn) and
+> exact-solves only that. The 1v1 generator emits the live root plus EVERY
+> immediate sibling with an exact value, via evaluate_live_pre_roll. Merged 1v1
+> pools hold 436,500 on-policy roots against 5,063,449 counterfactual siblings
+> — about 92% of its exact decision data is counterfactual. The 2v2 file holds
+> 160,000 chosen states and ZERO siblings.
+>
+> The sweep's own counterfactual top-up would have partly covered this, but it
+> is gated on `candidates[h] >= positions_per_horizon * 2`, and 20,000
+> candidates against ppd=10,000 hits that boundary exactly — so it was skipped
+> at every horizon. The 1v1 run had ~27,675 candidates against a 60,000
+> threshold, so its deeper shells did get counterfactual children.
+>
+> Fraction of each live action set that the single chosen state represents:
+> exact tail 14-17%, D_20 7.5%, D_40 4.4%, D_120 1.4%, D_310 0.29%.
+>
+> **Why that produces exactly the observed contradiction.** The network picks
+> moves by RANKING all candidate afterstates, but training and retention
+> constrained only the action the old policy chose. MAE on that narrow slice
+> improves while the rejected alternatives — which decide rankings — drift
+> freely. As the policy shifts it visits precisely the unprotected states. More
+> swept shells means more global updates and worse covariate shift, which
+> reproduces the "depth curve" without propagation being the cause.
+>
+> This was already known and written down: 21_endgame_plan_of_record.md says
+> expectimax needs the rejected placements, and doc 22 calls the counterfactual
+> children "the structurally important half". I did not carry it into the 2v2
+> generator.
+>
+> **Secondary error:** the "Supervised, NO backup" row is mislabelled. That run
+> used `--backup-to 8`, which backs D_8 up once (mean move ~0.079). The tool
+> could not express a genuinely backup-free run, so that row does not show
+> exact labels alone are harmful.
+>
+> **Still valid:** the three correctness probes (3,798 tensor comparisons, 48
+> team-algebra checks, 50 backup-identity checks) all pass, so the
+> perspective/team/backup implementation is sound. The tournament numbers are
+> real *for this chosen-state-only pipeline*. What does not follow is any claim
+> about the method, the variant, or anchor coverage.
+>
+> **A corrected experiment must:** emit complete exact sibling groups through
+> D_7; deliberately mix counterfactual children into every deeper retention
+> shell; split validation by game/root; and re-run a small supervised/D_20 gate
+> before another full sweep.
+
 
 Written 2026-08-09 overnight. Reads cold. Assumes only that you know the 1v1
 result: one sweep of exact-endgame propagation was worth ~+3.5 ELO and further
@@ -146,6 +198,66 @@ What remains as a candidate is total rewrite magnitude rather than coverage:
 backed-up labels. That is consistent with the 2v2 depth curve, but it is
 untested, and consistency is exactly the standard that just failed for
 coverage. Treat it as a hypothesis, not a finding.
+
+
+## Round 2 (2026-08-09): corpus fixed, and a NEW confound of my own making
+
+The corpus fault above was fixed: complete sibling groups (6.5/root), explicit
+counterfactual mixing at 0.532, game-level holdout, v1 files rejected. Results
+on the corrected corpus, 12,000 games:
+
+    arm                          D_8 held-out   ELO vs SP3-450k
+    gate nobackup  (D_20,  5.2k steps)  -14.4%   -3  [ -8, +2]
+    gate backup    (D_20,  5.2k steps)  -37.8%   -4  [ -9, +1]
+    full nobackup  (D_311, 121.6k)       -7.2%   -6  [-11, -1] *
+    full backup    (D_311, 121.6k)      -33.2%  -262 [-268,-256] *
+
+**Propagation demonstrably teaches real information**: at matched gradient
+budget and identical buffer, backups improve the honest-test horizon 4.6x more
+than the control (-33.2% vs -7.2%), measured against exact values from held-out
+GAMES. That part is solid and reproduces at both scales.
+
+**But the -262 vs the broken corpus's -115 is NOT a valid comparison.** I cut
+games 20,000 -> 12,000 in the same change that fixed the corpus, reasoning that
+12,000 "oversupplies the sampler" -- which counted POSITIONS and ignored
+DECISIONS, the exact error already corrected once that day:
+
+    corpus        games  train  distinct games per batch
+    broken (v1)   20000  16000   6411  (40.1% of corpus)
+    corrected(v2) 12000   9600   5510  (57.4% of corpus)
+
+So diversity moved the wrong way at the same time as the fix, and sibling groups
+add correlated positions from those same trajectories: more records, fewer
+independent games. Do not attribute -262 to the corpus design.
+
+### Why diversity is the binding constraint
+
+A game contributes one position at EVERY horizon, and those share the whole
+early board -- a D_50 snapshot is the D_100 snapshot plus 50 placements. So
+positions drastically overstate independent data:
+
+                          1v1        2v2 (12k games)
+    distinct decisions     64,000     9,600
+    siblings per decision  ~21 (D_6)  ~6.5
+    pool at the anchor     1,212,680  ~78,000
+    selected per sweep     150,000    40,000
+    fraction of pool taken  12%        51%
+    draws per decision      49         334
+    batch covers            12%        57% of all games
+    correlated snapshots
+      per game in buffer    86         346
+
+1v1 sampled a DIFFERENT 12% of a large pool each sweep; 2v2 takes half of
+everything, so consecutive batches are near-duplicates. That is the mechanism
+behind the measured overfitting: at 121,600 steps the anchors reach -52% while
+generalisation to D_8 FALLS to -7.2%, against -14.4% at 5,200 steps.
+
+### The run in flight
+
+80,000 games -> 64,000 training games -> 12% batch coverage, matching 1v1
+exactly. --max-games carves the same corpus into a 20,000-game arm, giving the
+like-for-like counterpart to the broken -115 that I destroyed by changing two
+variables at once. Arms: v2@20k, v2@80k, v2@80k --no-backup.
 
 ## Where this leaves the programme
 

@@ -150,6 +150,11 @@ struct Options {
     // run used --backup-to 8, which still backs D_8 up once.
     bool no_backup = false;
     bool allow_incomplete = false;
+    // Use only the first N games of the corpus. Lets one large generation serve
+    // several diversity points: batch coverage is set by the number of distinct
+    // GAMES, not by record count, so this is the knob that actually varies the
+    // thing that binds. 0 = use everything.
+    uint64_t max_games = 0;
     // Share of each swept shell drawn from counterfactual siblings rather than
     // states the baseline chose. Default matches 1v1's REALIZED mix (46.8/53.2).
     //
@@ -198,6 +203,7 @@ void usage() {
         << "  --counterfactual-share F  share of each swept shell drawn from sibling\n"
         << "                            actions rather than chosen states, default 0.532\n"
         << "                            (1v1's realized mix; its RULE yields 0 here)\n"
+        << "  --max-games N             use only the first N games of the corpus\n"
         << "  --no-backup               keep exact anchors, perform zero backups\n"
         << "  --retention-only          null control: baseline labels everywhere,\n"
         << "                            no exact labels, no backups\n"
@@ -241,6 +247,7 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--retention-only") opt.retention_only = true;
         else if (arg == "--no-backup") opt.no_backup = true;
         else if (arg == "--allow-incomplete-corpus") opt.allow_incomplete = true;
+        else if (arg == "--max-games") opt.max_games = std::stoull(next("--max-games"));
         else if (arg == "--counterfactual-share") opt.counterfactual_share = std::stod(next("--counterfactual-share"));
         else if (arg == "--steps-per-round") opt.steps_per_round = std::stoi(next("--steps-per-round"));
         else if (arg == "--batch-size") opt.batch_size = std::stoi(next("--batch-size"));
@@ -390,6 +397,7 @@ uint64_t buffer_fingerprint(const Options& opt, const std::string& pool_identity
     mix_i(opt.backup_to);
     mix_i(opt.retention_only ? 1 : 0);
     mix_i(opt.no_backup ? 1 : 0);
+    mix(&opt.max_games, sizeof(opt.max_games));
     mix(&opt.counterfactual_share, sizeof(opt.counterfactual_share));
     mix_i(input_size);
     mix(&opt.seed, sizeof(opt.seed));
@@ -569,6 +577,7 @@ int main(int argc, char** argv) {
                 if (!is) throw std::runtime_error("position file truncated");
                 for (uint64_t i = 0; i < want; ++i) {
                     const auto& r = chunk[static_cast<size_t>(i)];
+                    if (opt.max_games != 0 && r.game_id > opt.max_games) continue;
                     PoolRecord out;
                     out.board = r.board;
                     out.perspective_player = r.perspective_player;
@@ -654,6 +663,16 @@ int main(int argc, char** argv) {
                     candidates[h].push_back(e);
                 }
             }
+            // Index parents by horizon in ONE pass. The previous code rescanned
+            // the whole corpus for every shell -- O(shells x records), which is
+            // 1.3e9 comparisons at 12k games and 8.2e9 at 80k, single-threaded
+            // and paid on every sweep rather than once.
+            std::map<int, std::vector<const PoolRecord*>> parents_by_horizon;
+            for (const PoolRecord& record : pool_records) {
+                if (holdout_games.count(record.game_id) != 0) continue;
+                parents_by_horizon[record.horizon].push_back(&record);
+            }
+
             // Counterfactual children of the shell above. These are not an
             // optional top-up: the network picks moves by RANKING an action
             // set, so a buffer of only the states the old policy CHOSE
@@ -678,13 +697,10 @@ int main(int argc, char** argv) {
                     std::shuffle(candidates[h].begin(), candidates[h].end(), rng);
                     candidates[h].resize(keep_onpolicy);
                 }
-                std::vector<const PoolRecord*> parents;
-                for (const PoolRecord& record : pool_records) {
-                    if (record.horizon == h + 1 &&
-                        holdout_games.count(record.game_id) == 0) {
-                        parents.push_back(&record);
-                    }
-                }
+                auto pit = parents_by_horizon.find(h + 1);
+                std::vector<const PoolRecord*> parents =
+                    (pit == parents_by_horizon.end()) ? std::vector<const PoolRecord*>{}
+                                                      : pit->second;
                 // Shuffle, and take a bounded number of children per parent.
                 // Walking parents in file order drew every counterfactual from
                 // the first ~29 games: 50% by record count, near-zero root
