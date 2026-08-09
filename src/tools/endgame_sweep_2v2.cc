@@ -130,6 +130,13 @@ struct Options {
     // which point the sweep should start at 8 and hold exact through 7.
     int exact_through = -1;   // -1 = shell_from - 1
     int shell_to = 311;
+    // Last shell to BACK UP. The buffer always spans 1..shell_to; this bounds
+    // only the sweep loop. They are different concepts, and conflating them
+    // cost a whole experiment: lowering shell_to to "sweep less" also shrinks
+    // the TRAINING DISTRIBUTION to those horizons, so the network never sees a
+    // midgame position and catastrophically forgets — which reads as the sweep
+    // being more damaging when it is really a starved buffer. -1 = shell_to.
+    int backup_to = -1;
     int steps_per_round = 400;
     int batch_size = 8192;
     int eval_every_shells = 10;
@@ -159,7 +166,10 @@ void usage() {
         << "  --shell-from K            first shell to back up, default 9\n"
         << "  --exact-through K         hold exact V* permanently at horizons <= K,\n"
         << "                            default --shell-from minus 1\n"
-        << "  --shell-to K              last shell, default 311\n"
+        << "  --shell-to K              last shell IN THE BUFFER, default 311\n"
+        << "  --backup-to K             last shell to back up, default --shell-to;\n"
+        << "                            lower it to shrink the SWEPT region without\n"
+        << "                            shrinking the training distribution\n"
         << "  --steps-per-round N       training steps between shells, default 400\n"
         << "  --batch-size N            default 8192\n"
         << "  --learning-rate X         default 0.0001\n"
@@ -193,6 +203,7 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--shell-from") opt.shell_from = std::stoi(next("--shell-from"));
         else if (arg == "--exact-through") opt.exact_through = std::stoi(next("--exact-through"));
         else if (arg == "--shell-to") opt.shell_to = std::stoi(next("--shell-to"));
+        else if (arg == "--backup-to") opt.backup_to = std::stoi(next("--backup-to"));
         else if (arg == "--steps-per-round") opt.steps_per_round = std::stoi(next("--steps-per-round"));
         else if (arg == "--batch-size") opt.batch_size = std::stoi(next("--batch-size"));
         else if (arg == "--learning-rate") opt.learning_rate = std::stod(next("--learning-rate"));
@@ -212,6 +223,10 @@ Options parse_options(int argc, char** argv) {
         throw std::runtime_error("--checkpoint, --positions, --out and a Lucky Yams rule are required");
     }
     if (opt.exact_through < 0) opt.exact_through = opt.shell_from - 1;
+    if (opt.backup_to < 0) opt.backup_to = opt.shell_to;
+    if (opt.backup_to > opt.shell_to || opt.backup_to < opt.shell_from) {
+        throw std::runtime_error("--backup-to must lie between --shell-from and --shell-to");
+    }
     if (opt.exact_through >= opt.shell_from) {
         throw std::runtime_error("--exact-through must be below --shell-from");
     }
@@ -332,6 +347,7 @@ uint64_t buffer_fingerprint(const Options& opt, const std::string& pool_identity
     mix_i(opt.shell_from);
     mix_i(opt.exact_through);
     mix_i(opt.shell_to);
+    mix_i(opt.backup_to);
     mix_i(input_size);
     mix(&opt.seed, sizeof(opt.seed));
     mix(&opt.holdout_fraction, sizeof(opt.holdout_fraction));
@@ -783,7 +799,7 @@ int main(int argc, char** argv) {
         }
 
         const auto started = std::chrono::steady_clock::now();
-        for (int shell = start_shell; shell <= opt.shell_to; ++shell) {
+        for (int shell = start_shell; shell <= opt.backup_to; ++shell) {
             // Freeze, back up this shell's slice, write the labels in place.
             student.wait_until_step_complete();
             const std::filesystem::path frozen = out / "teacher_tmp";
