@@ -155,15 +155,6 @@ struct Options {
     // GAMES, not by record count, so this is the knob that actually varies the
     // thing that binds. 0 = use everything.
     uint64_t max_games = 0;
-    // Train on the exact anchors BEFORE any backup, so propagation starts from
-    // a network that can actually value the children it will be asked about.
-    //
-    // Measured: backing up D_8 with the baseline gives targets with 0.100 error
-    // against exact V*, only 13% better than the network's own opinion. After
-    // fitting the anchors the same targets carry 0.035 error -- 2.9x better.
-    // Without this the first shells manufacture labels that are close to noise,
-    // and every deeper shell compounds them.
-    int warmup_steps = 0;
     // Share of each swept shell drawn from counterfactual siblings rather than
     // states the baseline chose. Default matches 1v1's REALIZED mix (46.8/53.2).
     //
@@ -213,9 +204,6 @@ void usage() {
         << "                            actions rather than chosen states, default 0.532\n"
         << "                            (1v1's realized mix; its RULE yields 0 here)\n"
         << "  --max-games N             use only the first N games of the corpus\n"
-        << "  --warmup-steps N          fit the exact anchors for N steps before any\n"
-        << "                            backup, so propagation starts from a network\n"
-        << "                            that can value its own children\n"
         << "  --no-backup               keep exact anchors, perform zero backups\n"
         << "  --retention-only          null control: baseline labels everywhere,\n"
         << "                            no exact labels, no backups\n"
@@ -260,7 +248,6 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--no-backup") opt.no_backup = true;
         else if (arg == "--allow-incomplete-corpus") opt.allow_incomplete = true;
         else if (arg == "--max-games") opt.max_games = std::stoull(next("--max-games"));
-        else if (arg == "--warmup-steps") opt.warmup_steps = std::stoi(next("--warmup-steps"));
         else if (arg == "--counterfactual-share") opt.counterfactual_share = std::stod(next("--counterfactual-share"));
         else if (arg == "--steps-per-round") opt.steps_per_round = std::stoi(next("--steps-per-round"));
         else if (arg == "--batch-size") opt.batch_size = std::stoi(next("--batch-size"));
@@ -411,7 +398,6 @@ uint64_t buffer_fingerprint(const Options& opt, const std::string& pool_identity
     mix_i(opt.retention_only ? 1 : 0);
     mix_i(opt.no_backup ? 1 : 0);
     mix(&opt.max_games, sizeof(opt.max_games));
-    mix_i(opt.warmup_steps);
     mix(&opt.counterfactual_share, sizeof(opt.counterfactual_share));
     mix_i(input_size);
     mix(&opt.seed, sizeof(opt.seed));
@@ -565,6 +551,14 @@ int main(int argc, char** argv) {
             if (header.magic != endgame2v2::kPositionFileMagic) {
                 throw std::runtime_error(opt.positions + " is not a 2v2 position file");
             }
+            // Structural validation, all of it required rather than advisory.
+            // A corpus is expensive and a subtly wrong one costs far more than
+            // a missing one, as this project has now demonstrated twice.
+            if (header.requested_games == 0) {
+                throw std::runtime_error(
+                    opt.positions + " declares requested_games = 0, so it predates provenance "
+                    "tracking and its completeness cannot be established. Regenerate.");
+            }
             if (header.requested_games != header.completed_games && !opt.allow_incomplete) {
                 throw std::runtime_error(
                     opt.positions + " is incomplete: " + std::to_string(header.completed_games) +
@@ -588,6 +582,17 @@ int main(int argc, char** argv) {
             const auto bytes = std::filesystem::file_size(opt.positions);
             const uint64_t by_size =
                 (bytes - sizeof(header)) / sizeof(endgame2v2::PositionRecord);
+            // Exact size, not a floored record count: a trailing partial
+            // record would otherwise be silently dropped and the file would
+            // look consistent.
+            const uint64_t exact_bytes =
+                sizeof(header) + header.record_count * sizeof(endgame2v2::PositionRecord);
+            if (bytes != exact_bytes) {
+                throw std::runtime_error(
+                    opt.positions + " has " + std::to_string(bytes) + " bytes but its header "
+                    "implies exactly " + std::to_string(exact_bytes) +
+                    ": truncated, appended to, or written by a different layout.");
+            }
             const uint64_t count = header.record_count;
             if (count == 0 || count != by_size) {
                 throw std::runtime_error(
@@ -1020,31 +1025,6 @@ int main(int argc, char** argv) {
                 }
                 std::cout << std::fixed << std::setprecision(5) << (sum / n) << "\n" << std::flush;
             }
-        }
-
-        if (opt.warmup_steps > 0 && start_shell == opt.shell_from) {
-            std::cout << "Warmup: " << opt.warmup_steps
-                      << " steps on the exact anchors before any backup\n" << std::flush;
-            std::mt19937_64 wrng(opt.seed ^ 0x5DEECE66DULL);
-            for (int s2 = 1; s2 <= opt.warmup_steps; ++s2) {
-                for (int i = 0; i < opt.batch_size; ++i) {
-                    const int h = horizons[pick_h(wrng)];
-                    const std::vector<Entry>& list = buffer[h];
-                    const size_t idx = wrng() % list.size();
-                    std::memcpy(batch_states.data() + static_cast<size_t>(i) * cfg.input_size,
-                                states.data() + (offset[h] + idx) * cfg.input_size,
-                                static_cast<size_t>(cfg.input_size) * sizeof(float));
-                    batch_targets[static_cast<size_t>(i)] = list[idx].target;
-                }
-                student.train_step(batch_states.data(), batch_targets.data(), opt.batch_size);
-            }
-            student.wait_until_step_complete();
-            Json w = score_holdout();
-            double sum = 0.0; int cnt = 0;
-            for (auto it = w.begin(); it != w.end(); ++it) { sum += it.value().at("mae").get<double>(); ++cnt; }
-            std::cout << "Warmup done, held-out exact MAE " << std::fixed << std::setprecision(5)
-                      << (sum / cnt) << "\n" << std::flush;
-            report["warmup_holdout_mae"] = std::move(w);
         }
 
         const auto started = std::chrono::steady_clock::now();

@@ -42,6 +42,7 @@
 #include "solver/precomputed_tables.h"
 #include "tools/endgame_baseline_contract.h"
 #include "tools/endgame_manifest.h"
+#include "tools/pooled_inference.h"
 #include "tools/versioned_nn_play_turn.h"
 
 namespace {
@@ -330,19 +331,15 @@ uint64_t root_id(uint64_t game_id, uint16_t horizon) {
     return game_id * static_cast<uint64_t>(Yams1v1::kTotalCells + 1) + horizon;
 }
 
+// Pooled inference lives in tools/pooled_inference.h so the 1v1 and 2v2
+// generators cannot drift apart. They already did once: the 2v2 tool grew its
+// own copy that viewed rows at input_size instead of kTensorSize and corrupted
+// every row after the first.
 void run_model(ProYamsNet& model, torch::Device device, float* latest_rows,
                int rows, int input_width, std::vector<double>& output_values) {
-    output_values.resize(static_cast<size_t>(rows));
-    if (rows == 0) return;
-    torch::NoGradGuard no_grad;
-    auto input = torch::from_blob(latest_rows, {rows, Yams1v1::kTensorSize},
-                                  torch::kFloat32);
-    if (input_width < Yams1v1::kTensorSize) {
-        input = input.slice(1, 0, input_width).contiguous();
-    }
-    auto output = model.forward(input.to(device)).to(torch::kCPU).contiguous().view({-1});
-    const float* ptr = output.data_ptr<float>();
-    for (int i = 0; i < rows; ++i) output_values[static_cast<size_t>(i)] = ptr[i];
+    std::vector<float> tmp;
+    endgame_tool::pooled_forward<Yams1v1>(model, device, latest_rows, rows, input_width, tmp);
+    output_values.assign(tmp.begin(), tmp.end());
 }
 
 // ---------------------------------------------------------------------------

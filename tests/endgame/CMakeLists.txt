@@ -2,14 +2,18 @@ add_executable(endgame_tests
     corpus_test.cc
     decided_bound_test.cc
     exact_solver_test.cc
+    pooled_inference_test.cc
 )
 # engine's tensor implementation uses solver DP helpers, while solver also
 # depends on engine. Rescan the two static archives for this tensor test.
 target_link_libraries(endgame_tests PRIVATE
     endgame
+    model
     "$<LINK_GROUP:RESCAN,solver,engine>"
     gtest_main
+    ${TORCH_LIBRARIES}
 )
+target_include_directories(endgame_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME endgame_tests COMMAND endgame_tests)
 set_tests_properties(endgame_tests PROPERTIES
     ENVIRONMENT "PRO_YAMS_NO_DP=1;OMP_WAIT_POLICY=passive;OMP_NUM_THREADS=1"

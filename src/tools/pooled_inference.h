@@ -14,6 +14,8 @@
 // trajectories the network never actually chose. Shared here so the 1v1 and 2v2
 // paths cannot drift apart again.
 // ---------------------------------------------------------------------------
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <torch/torch.h>
@@ -26,6 +28,19 @@ namespace endgame_tool {
 template <typename Traits>
 void pooled_forward(ProYamsNet& model, torch::Device device, const float* rows,
                     int count, int input_width, std::vector<float>& out) {
+    // Validated rather than assumed: the stride fault this helper exists to
+    // prevent was invisible at runtime and only showed up as bad training data
+    // hours later. A width that disagrees with the model is the same class of
+    // silent error, so refuse it here.
+    if (input_width <= 0 || input_width > Traits::kTensorSize) {
+        throw std::runtime_error("pooled_forward: input_width " + std::to_string(input_width) +
+                                 " outside (0, " + std::to_string(Traits::kTensorSize) + "]");
+    }
+    if (input_width != model.config().input_size) {
+        throw std::runtime_error("pooled_forward: input_width " + std::to_string(input_width) +
+                                 " does not match the model's " +
+                                 std::to_string(model.config().input_size));
+    }
     out.assign(static_cast<size_t>(count < 0 ? 0 : count), 0.0f);
     if (count <= 0) return;
     torch::NoGradGuard no_grad;
