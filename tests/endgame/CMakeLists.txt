@@ -3,6 +3,7 @@ add_executable(endgame_tests
     decided_bound_test.cc
     exact_solver_test.cc
     pooled_inference_test.cc
+    chosen_path_equivalence_test.cc
 )
 # engine's tensor implementation uses solver DP helpers, while solver also
 # depends on engine. Rescan the two static archives for this tensor test.
