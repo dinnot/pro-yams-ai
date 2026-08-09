@@ -24,3 +24,4 @@ artifacts/endgame_pilot/
 .antigravitycli/
 # Baked deploy assets staged from the sibling pro-yams repo (see deploy/stage-assets.sh)
 deploy/assets/
+artifacts/endgame_2v2/
