@@ -27,9 +27,18 @@
 
 namespace endgame2v2 {
 
-// v1 = "YMS2v2P" (chosen-state only, REJECTED). v2 adds sibling groups and ids.
+// v1 "YMS2v2P"  chosen-state only, no siblings                    -> REJECTED
+// v2 "YMS2v2P2" sibling groups + ids, but generated with a pooled
+//               inference stride bug: rows were viewed at input_size
+//               (2126) while written at kTensorSize (2174), so every
+//               row after the first in each batch was mis-aligned and
+//               the recorded trajectories are NOT what the network
+//               would have played. 100% of rows affected except row 0.  -> REJECTED
+// v3 "YMS2v2P3" same layout as v2, generated through the shared
+//               pooled_forward helper and covered by pooled_stride_test.
 inline constexpr uint64_t kPositionFileMagicV1 = 0x594d5332763250ULL;
-inline constexpr uint64_t kPositionFileMagic   = 0x594d533276325032ULL;  // "YMS2v2P2"
+inline constexpr uint64_t kPositionFileMagicV2 = 0x594d533276325032ULL;
+inline constexpr uint64_t kPositionFileMagic   = 0x594d533276325033ULL;  // "YMS2v2P3"
 
 enum class Origin : uint8_t {
     kChosen   = 0,  // the afterstate the baseline actually played
@@ -45,6 +54,8 @@ struct PositionFileHeader {
     uint32_t solver_failures = 0;  // roots whose exact solve did not complete
     uint64_t record_count = 0;     // patched after the final write
     uint64_t root_count = 0;       // distinct decisions with a complete group
+    uint64_t requested_games = 0;  // what the run was asked for
+    uint64_t completed_games = 0;  // what it actually finished; must match
 };
 
 struct PositionRecord {

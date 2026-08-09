@@ -62,6 +62,7 @@
 #include "tools/endgame_baseline_contract.h"
 #include "tools/endgame_manifest.h"
 #include "tools/endgame_position_file_2v2.h"
+#include "tools/pooled_inference.h"
 #include "tools/versioned_nn_play_turn.h"
 
 namespace {
@@ -161,14 +162,6 @@ struct GameSlot {
     explicit GameSlot(uint64_t s) : rng(s) {}
 };
 
-void run_model(ProYamsNet& model, const torch::Device& device, const float* rows,
-               int count, int width, std::vector<float>& out) {
-    if (count == 0) { out.clear(); return; }
-    torch::NoGradGuard no_grad;
-    auto input = torch::from_blob(const_cast<float*>(rows), {count, width}, torch::kFloat32);
-    auto result = model.forward(input.to(device)).to(torch::kCPU).contiguous().view({-1});
-    out.assign(result.data_ptr<float>(), result.data_ptr<float>() + count);
-}
 
 }  // namespace
 
@@ -219,6 +212,7 @@ int main(int argc, char** argv) {
 
         const auto started = std::chrono::steady_clock::now();
         uint64_t written = 0, solved = 0, roots_solved = 0, solver_failures = 0;
+        uint64_t games_done = 0;
         std::vector<float> pooled, values;
         std::vector<int> rows_per(opt.cohort), offsets(opt.cohort), placing(opt.cohort);
         // Pre-placement boards, needed to enumerate a turn's whole action set.
@@ -277,8 +271,8 @@ int main(int argc, char** argv) {
                     total_rows += count;
                 }
                 if (active == 0) break;
-                run_model(holder.model_mut(), device, pooled.data(), total_rows,
-                          cfg.input_size, values);
+                endgame_tool::pooled_forward<G>(holder.model_mut(), device, pooled.data(),
+                                                total_rows, cfg.input_size, values);
                 for (int i = 0; i < n; ++i) {
                     GameSlot& slot = *slots[static_cast<size_t>(i)];
                     if (is_terminal<G>(slot.state.board)) continue;
@@ -425,6 +419,7 @@ int main(int argc, char** argv) {
             const double secs =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
             const int done = base + n;
+            games_done = static_cast<uint64_t>(done);
             std::cout << "  games " << done << "/" << opt.games << "  positions " << written
                       << "  exact " << solved << " (" << roots_solved << " roots, "
                       << std::fixed << std::setprecision(1)
@@ -435,7 +430,22 @@ int main(int argc, char** argv) {
                       << std::flush;
         }
 
+        // Fail closed on signals. g_stop breaks the loops but the code below
+        // used to patch the header and rename anyway, publishing a truncated
+        // corpus as a complete one. Roots skipped by a signal are not counted
+        // as solver failures either, so completeness cannot be inferred from
+        // that field alone.
+        const bool stopped = g_stop.load(std::memory_order_relaxed);
+        const bool all_games = (games_done >= opt.games);
+        if (stopped || !all_games) {
+            std::cerr << "endgame_gen_2v2: interrupted after " << games_done << "/"
+                      << opt.games << " games — leaving " << partial
+                      << " in place and NOT publishing it as a corpus\n";
+            return 2;
+        }
         header.record_count = written;
+        header.requested_games = static_cast<uint64_t>(opt.games);
+        header.completed_games = games_done;
         header.root_count = roots_solved;
         header.solver_failures = static_cast<uint32_t>(solver_failures);
         os.seekp(0);

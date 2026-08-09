@@ -219,3 +219,17 @@ target_include_directories(vstar_consistency_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src
 add_executable(backup_identity_2v2 backup_identity_2v2.cc)
 target_link_libraries(backup_identity_2v2 PRIVATE endgame engine solver)
 target_include_directories(backup_identity_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(backup_quality_2v2 backup_quality_2v2.cc)
+target_link_libraries(backup_quality_2v2 PRIVATE
+    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    ${TORCH_LIBRARIES}
+)
+target_include_directories(backup_quality_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(pooled_stride_test pooled_stride_test.cc)
+target_link_libraries(pooled_stride_test PRIVATE
+    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    ${TORCH_LIBRARIES}
+)
+target_include_directories(pooled_stride_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
