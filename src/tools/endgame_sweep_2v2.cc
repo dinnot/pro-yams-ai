@@ -794,6 +794,28 @@ int main(int argc, char** argv) {
         pool_records.clear();
         pool_records.shrink_to_fit();
 
+        // Realized composition, not the candidate pool: the quota sampler is
+        // the thing that has to be right, and "200 on-policy + 200
+        // counterfactual" describes what was available, not what was taken.
+        {
+            std::cout << "Realized buffer composition (share counterfactual, distinct games):\n";
+            for (const int h : {opt.shell_from, opt.shell_from + 20,
+                                (opt.shell_from + opt.shell_to) / 2, opt.shell_to}) {
+                auto it = buffer.find(h);
+                if (it == buffer.end() || it->second.empty()) continue;
+                size_t cf = 0;
+                std::set<uint64_t> src;
+                for (const Entry& e : it->second) {
+                    cf += e.counterfactual ? 1 : 0;
+                    if (e.game_id != 0) src.insert(e.game_id);
+                }
+                std::cout << "  D_" << h << ": " << std::fixed << std::setprecision(3)
+                          << (static_cast<double>(cf) / static_cast<double>(it->second.size()))
+                          << " cf, " << src.size() << " distinct source games of "
+                          << it->second.size() << " positions\n";
+            }
+        }
+
         size_t total = 0;
         for (const auto& [h, list] : buffer) total += list.size();
         std::cout << "Buffer: " << total << " positions across " << buffer.size()
