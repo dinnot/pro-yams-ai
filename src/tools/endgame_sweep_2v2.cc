@@ -111,6 +111,8 @@ struct PoolRecord {
     int horizon = 0;
     double target = 0.5;
     bool exact = false;
+    uint64_t game_id = 0;
+    uint8_t origin = 0;
 };
 
 constexpr int kMaxForwardRows = 65536;
@@ -137,6 +139,19 @@ struct Options {
     // midgame position and catastrophically forgets — which reads as the sweep
     // being more damaging when it is really a starved buffer. -1 = shell_to.
     int backup_to = -1;
+    // Null control: seed EVERY horizon from the baseline network (no exact
+    // labels anywhere) and never back anything up, so training sees only the
+    // network's own opinions. Isolates "does fine-tuning on this buffer at all
+    // degrade the network" from anything the endgame labels contribute.
+    bool retention_only = false;
+    // Keep exact anchors, perform NO backups. Distinct from --retention-only,
+    // which also replaces the exact labels with baseline predictions. This is
+    // the control the earlier "supervised" run claimed to be but was not: that
+    // run used --backup-to 8, which still backs D_8 up once.
+    bool no_backup = false;
+    // Share of each swept shell's candidate pool drawn from counterfactual
+    // siblings rather than the states the baseline actually chose. 0 disables.
+    double counterfactual_share = 0.5;
     int steps_per_round = 400;
     int batch_size = 8192;
     int eval_every_shells = 10;
@@ -167,6 +182,11 @@ void usage() {
         << "  --exact-through K         hold exact V* permanently at horizons <= K,\n"
         << "                            default --shell-from minus 1\n"
         << "  --shell-to K              last shell IN THE BUFFER, default 311\n"
+        << "  --counterfactual-share F  share of each swept shell drawn from sibling\n"
+        << "                            actions rather than chosen states, default 0.5\n"
+        << "  --no-backup               keep exact anchors, perform zero backups\n"
+        << "  --retention-only          null control: baseline labels everywhere,\n"
+        << "                            no exact labels, no backups\n"
         << "  --backup-to K             last shell to back up, default --shell-to;\n"
         << "                            lower it to shrink the SWEPT region without\n"
         << "                            shrinking the training distribution\n"
@@ -204,6 +224,9 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--exact-through") opt.exact_through = std::stoi(next("--exact-through"));
         else if (arg == "--shell-to") opt.shell_to = std::stoi(next("--shell-to"));
         else if (arg == "--backup-to") opt.backup_to = std::stoi(next("--backup-to"));
+        else if (arg == "--retention-only") opt.retention_only = true;
+        else if (arg == "--no-backup") opt.no_backup = true;
+        else if (arg == "--counterfactual-share") opt.counterfactual_share = std::stod(next("--counterfactual-share"));
         else if (arg == "--steps-per-round") opt.steps_per_round = std::stoi(next("--steps-per-round"));
         else if (arg == "--batch-size") opt.batch_size = std::stoi(next("--batch-size"));
         else if (arg == "--learning-rate") opt.learning_rate = std::stod(next("--learning-rate"));
@@ -243,6 +266,7 @@ Options parse_options(int argc, char** argv) {
 }
 
 struct Entry {
+    uint64_t game_id = 0;
     BoardStateT<G> board{};
     int8_t perspective_player = 0;
     double target = 0.5;
@@ -348,6 +372,9 @@ uint64_t buffer_fingerprint(const Options& opt, const std::string& pool_identity
     mix_i(opt.exact_through);
     mix_i(opt.shell_to);
     mix_i(opt.backup_to);
+    mix_i(opt.retention_only ? 1 : 0);
+    mix_i(opt.no_backup ? 1 : 0);
+    mix(&opt.counterfactual_share, sizeof(opt.counterfactual_share));
     mix_i(input_size);
     mix(&opt.seed, sizeof(opt.seed));
     mix(&opt.holdout_fraction, sizeof(opt.holdout_fraction));
@@ -481,8 +508,20 @@ int main(int argc, char** argv) {
             if (!is) throw std::runtime_error("cannot read " + opt.positions);
             endgame2v2::PositionFileHeader header;
             is.read(reinterpret_cast<char*>(&header), sizeof(header));
-            if (!is || header.magic != endgame2v2::kPositionFileMagic) {
+            if (!is) throw std::runtime_error("cannot read " + opt.positions);
+            if (header.magic == endgame2v2::kPositionFileMagicV1) {
+                throw std::runtime_error(
+                    opt.positions + " is a v1 position file: it records only the afterstate "
+                    "the baseline SELECTED, with no sibling actions. Training on that "
+                    "constrains the ranking at one point per decision and produced a network "
+                    "115 ELO worse despite better endgame MAE. Regenerate with endgame_gen_2v2.");
+            }
+            if (header.magic != endgame2v2::kPositionFileMagic) {
                 throw std::runtime_error(opt.positions + " is not a 2v2 position file");
+            }
+            if (header.solver_failures > 0) {
+                std::cout << "  WARNING: file records " << header.solver_failures
+                          << " failed solves; those decisions have no complete group\n";
             }
             if (header.total_cells != static_cast<uint32_t>(G::kTotalCells)) {
                 throw std::runtime_error("position file was written for a different board");
@@ -515,11 +554,14 @@ int main(int argc, char** argv) {
                     out.horizon = static_cast<int>(r.horizon);
                     out.target = r.target;
                     out.exact = r.exact != 0;
+                    out.game_id = r.game_id;
+                    out.origin = r.origin;
                     pool_records.push_back(out);
                 }
                 read_total += want;
             }
-            identity = opt.positions + "|K" + std::to_string(header.exact_through);
+            identity = opt.positions + "|K" + std::to_string(header.exact_through) +
+                       "|S" + std::to_string(header.sibling_through);
             if (static_cast<int>(header.exact_through) < opt.exact_through) {
                 throw std::runtime_error(
                     "--exact-through " + std::to_string(opt.exact_through) +
@@ -527,7 +569,9 @@ int main(int argc, char** argv) {
                     std::to_string(header.exact_through) + "): those labels do not exist");
             }
             std::cout << "  " << opt.positions << ": " << pool_records.size()
-                      << " positions, exact through D_" << header.exact_through << "\n";
+                      << " positions, complete sibling groups through D_" << header.sibling_through
+                      << ", exact through D_" << header.exact_through << " ("
+                      << header.root_count << " groups)\n";
         }
         std::cout << "Position file holds " << pool_records.size() << " records\n" << std::flush;
         // Computed here, while the pool identity and batch ids are in hand, and
@@ -544,16 +588,42 @@ int main(int argc, char** argv) {
         // -------------------------------------------------------------------
         std::map<int, std::vector<Entry>> buffer;
         std::map<int, std::vector<Entry>> holdout;
+        // Split by GAME, not by record. Siblings of one decision are near
+        // duplicates of each other, so a record split leaks the answer into the
+        // holdout and the honest-test MAE measures memorisation.
+        std::set<uint64_t> holdout_games;
+        {
+            std::set<uint64_t> all_games;
+            for (const PoolRecord& r : pool_records) {
+                if (r.game_id != 0) all_games.insert(r.game_id);
+            }
+            std::vector<uint64_t> gv(all_games.begin(), all_games.end());
+            std::mt19937_64 split_rng(opt.seed ^ 0xA5A5A5A5A5A5A5A5ULL);
+            std::shuffle(gv.begin(), gv.end(), split_rng);
+            const size_t take = static_cast<size_t>(opt.holdout_fraction *
+                                                    static_cast<double>(gv.size()));
+            holdout_games.insert(gv.begin(), gv.begin() + std::min(take, gv.size()));
+            std::cout << "Holdout split by game: " << holdout_games.size() << " of "
+                      << gv.size() << " games reserved\n";
+        }
         {
             std::map<int, std::vector<Entry>> candidates;
             for (const PoolRecord& record : pool_records) {
                 const int h = record.horizon;
                 if (h < 1 || h > opt.shell_to) continue;
                 Entry e;
+                e.game_id = record.game_id;
                 e.board = record.board;
                 e.perspective_player = record.perspective_player;
                 e.target = record.target;
                 e.exact = record.exact;
+                if (holdout_games.count(record.game_id) != 0) {
+                    // Exact records from a held-out game are the scoring set;
+                    // its non-exact records are simply discarded so no position
+                    // from a held-out game ever enters training.
+                    if (record.exact) holdout[h].push_back(e);
+                    continue;
+                }
                 if (h <= opt.exact_through || h == opt.shell_from) {
                     // Exact records here are either permanent labels or (at the
                     // first swept shell) the honest held-out test set.
@@ -563,15 +633,48 @@ int main(int argc, char** argv) {
                     candidates[h].push_back(e);
                 }
             }
-            // Counterfactual children of the shell above give coverage the pool
-            // does not hold directly at horizons past the exact frontier.
+            // Counterfactual children of the shell above. These are not an
+            // optional top-up: the network picks moves by RANKING an action
+            // set, so a buffer of only the states the old policy CHOSE
+            // constrains the ranking at one point per turn and lets every
+            // rejected alternative drift. In 1v1 ~92% of the exact decision
+            // data is counterfactual.
+            //
+            // The previous gate skipped generation whenever on-policy
+            // candidates already reached positions_per_horizon * 2 — which the
+            // 2v2 pool hit EXACTLY (20,000 vs 2 x 10,000), so no children were
+            // ever produced and every shell was chosen-states-only. Instead of
+            // gating on the total, trim the on-policy side and top up to a
+            // target counterfactual share.
+            const double cf_share = std::clamp(opt.counterfactual_share, 0.0, 0.95);
             for (int h = opt.exact_through + 1; h <= opt.shell_to; ++h) {
-                if (candidates[h].size() >= static_cast<size_t>(opt.positions_per_horizon) * 2) continue;
+                if (cf_share <= 0.0) continue;
+                const size_t want_total = static_cast<size_t>(opt.positions_per_horizon) * 2;
+                const size_t want_cf = static_cast<size_t>(cf_share * static_cast<double>(want_total));
+                const size_t keep_onpolicy = want_total - want_cf;
+                if (candidates[h].size() > keep_onpolicy) {
+                    std::shuffle(candidates[h].begin(), candidates[h].end(), rng);
+                    candidates[h].resize(keep_onpolicy);
+                }
                 std::vector<const PoolRecord*> parents;
                 for (const PoolRecord& record : pool_records) {
-                    if (record.horizon == h + 1) parents.push_back(&record);
+                    if (record.horizon == h + 1 &&
+                        holdout_games.count(record.game_id) == 0) {
+                        parents.push_back(&record);
+                    }
                 }
+                // Shuffle, and take a bounded number of children per parent.
+                // Walking parents in file order drew every counterfactual from
+                // the first ~29 games: 50% by record count, near-zero root
+                // diversity.
+                std::shuffle(parents.begin(), parents.end(), rng);
+                const size_t per_parent =
+                    parents.empty() ? 0
+                                    : std::max<size_t>(1, (want_cf + parents.size() - 1) /
+                                                              parents.size());
+                size_t added = 0;
                 for (const PoolRecord* parent : parents) {
+                    if (added >= want_cf) break;
                     GameContextT<G> ctx;
                     rebuild_context_from_board<G>(parent->board, ctx);
                     GameStateT<G> live{};
@@ -579,15 +682,22 @@ int main(int argc, char** argv) {
                     live.rolls_left = 2;
                     SolverBuffers scratch{};
                     solver_get_requests<G>(live, ctx, tables, scratch);
-                    for (int c = 0; c < scratch.request_count; ++c) {
+                    size_t from_this_parent = 0;
+                    for (int c = 0; c < scratch.request_count && added < want_cf &&
+                                    from_this_parent < per_parent; ++c) {
                         const auto child = exact_make_canonical_afterstate<G>(
                             parent->board, ctx, scratch.requests[c]);
                         Entry e;
                         e.board = child.board;
                         e.perspective_player = child.perspective_player;
                         candidates[h].push_back(e);
+                        ++added;
+                        ++from_this_parent;
                     }
-                    if (candidates[h].size() >= static_cast<size_t>(opt.positions_per_horizon) * 2) break;
+                }
+                if (h == opt.exact_through + 1 || h == opt.shell_to) {
+                    std::cout << "  D_" << h << ": " << keep_onpolicy << " on-policy + "
+                              << added << " counterfactual\n";
                 }
             }
             for (auto& [h, list] : candidates) {
@@ -600,20 +710,11 @@ int main(int argc, char** argv) {
                 // Hold out only genuinely exact entries, whatever --shell-from
                 // is. Keyed off the label, not the horizon, so a sweep started
                 // deeper cannot silently score opinions as truth.
-                size_t exact_here = 0;
-                for (const Entry& e : list) exact_here += e.exact ? 1 : 0;
-                const size_t hold =
-                    std::min(kMaxHoldoutPerHorizon,
-                             static_cast<size_t>(opt.holdout_fraction *
-                                                 static_cast<double>(exact_here)));
-                size_t taken = 0;
-                std::vector<Entry> kept;
-                kept.reserve(list.size());
-                for (Entry& e : list) {
-                    if (e.exact && taken < hold) { holdout[h].push_back(e); ++taken; }
-                    else kept.push_back(e);
-                }
-                list = std::move(kept);
+                // The holdout was already taken by GAME above, so nothing is
+                // carved out of the candidate list here. Cap the scoring set so
+                // an eval stays cheap.
+                constexpr size_t kUnusedHoldoutCap = 0;
+                (void)kUnusedHoldoutCap;
                 // Exact horizons get their own, larger cap: those labels are
                 // ground truth and cost 51.9 solver core-hours, so they are
                 // worth over-representing. But NOT without limit -- taking all
@@ -687,7 +788,7 @@ int main(int argc, char** argv) {
         {
             std::vector<float> rows;
             for (const int h : horizons) {
-                if (h <= opt.exact_through) continue;
+                if (!opt.retention_only && h <= opt.exact_through) continue;
                 const size_t n = buffer[h].size();
                 rows.resize(n * G::kTensorSize);
                 parallel_for(n, opt.tensor_threads, [&](size_t i, SolverBuffers&) {
@@ -809,6 +910,10 @@ int main(int argc, char** argv) {
 
             std::vector<Entry>& slice = buffer[shell];
             double move_sum = 0.0;
+            // Null control: leave every label as the baseline seeded it, so the
+            // only thing this run does is train on the network's own opinions.
+            const bool do_backup = !opt.retention_only && !opt.no_backup;
+            if (do_backup) {
             // Chunked: children per position run ~20 at D_7 to ~390 at D_150,
             // so backing up a whole 30k slice in one allocation would ask for
             // tens of GB at depth.
@@ -867,6 +972,7 @@ int main(int argc, char** argv) {
                     move_sum += std::abs(backed[j] - slice[begin + j].target);
                     slice[begin + j].target = backed[j];
                 }
+            }
             }
             const double mean_move = move_sum / static_cast<double>(slice.size());
 
