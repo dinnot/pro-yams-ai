@@ -37,12 +37,25 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # -march=native bakes the build host's ISA into the binary, which SIGILLs on a
-# different (older) deploy CPU. DEPLOY_PORTABLE swaps in a portable baseline
-# (x86-64-v3 = Haswell/2013+, safe on any modern server) for images/artifacts
-# that must run off the build machine. Default OFF preserves local -march=native.
-option(DEPLOY_PORTABLE "Use a portable ISA baseline (-march=x86-64-v3) instead of -march=native." OFF)
+# different (older) deploy CPU. DEPLOY_PORTABLE swaps in a portable baseline for
+# images/artifacts that must run off the build machine. Default OFF preserves
+# local -march=native.
+#
+# The baseline is per-architecture -- -march=x86-64-v3 is not a flag aarch64 gcc
+# accepts, so an ARM deploy build (e.g. the OCI Ampere A1 pool) fails at the
+# first TU without this split:
+#   x86_64  -> x86-64-v3   (Haswell/2013+, safe on any modern x86 server)
+#   aarch64 -> armv8.2-a   (Neoverse N1/N2, Graviton2+, Ampere Altra -- i.e.
+#                           every ARM server shape we might deploy on)
+# There are no x86 intrinsics anywhere in the tree, so the sources themselves
+# are architecture-neutral; only this flag needed to know the difference.
+option(DEPLOY_PORTABLE "Use a portable ISA baseline instead of -march=native." OFF)
 if(DEPLOY_PORTABLE)
-  set(PRO_YAMS_ARCH_FLAG "-march=x86-64-v3")
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(PRO_YAMS_ARCH_FLAG "-march=armv8.2-a")
+  else()
+    set(PRO_YAMS_ARCH_FLAG "-march=x86-64-v3")
+  endif()
 else()
   set(PRO_YAMS_ARCH_FLAG "-march=native")
 endif()

@@ -26,9 +26,8 @@
 // and doc 22 both flagged the counterfactual children as structurally
 // essential — in 1v1 they are ~92% of the exact decision data.
 //
-// Decidedness pruning is OFF for 2v2 (decided_bound is 2-player only), so
-// these are brute-force solves. Measured affordable: ~7.5x nodes per depth,
-// ~2.7 core-s at depth 8, so eight solves per game costs ~3.2 core-s.
+// Decidedness pruning is team-aware for 2v2 and can be disabled with
+// --no-decidedness-pruning for oracle comparisons.
 // ---------------------------------------------------------------------------
 #include <algorithm>
 #include <atomic>
@@ -49,6 +48,7 @@
 #include <torch/torch.h>
 
 #include "endgame/exact_solver.h"
+#include "eval/evaluator.h"
 #include "engine/context_rebuild.h"
 #include "engine/game_flow.h"
 #include "engine/game_rules.h"
@@ -61,6 +61,7 @@
 #include "solver/solver.h"
 #include "tools/endgame_baseline_contract.h"
 #include "tools/endgame_manifest.h"
+#include "tools/endgame_policy_attribution.h"
 #include "tools/endgame_position_file_2v2.h"
 #include "tools/pooled_inference.h"
 #include "tools/versioned_nn_play_turn.h"
@@ -83,6 +84,13 @@ struct Options {
     int cohort = 256;
     int threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
     uint64_t seed = 20260809;
+    // Replay this many games through ordinary, one-game-at-a-time inference
+    // and compare every input row/EV with the pooled generator path. With a
+    // cohort of one, the full ordinary trajectory must also match exactly.
+    int verify_games = 0;
+    double verify_ev_tolerance = 1e-5;
+    double verify_policy_tolerance = 2e-5;
+    bool verify_policy_attribution = false;
     bool decidedness_pruning = true;
     bool lucky_yams = true;
     bool rule_choice_set = false;
@@ -105,6 +113,15 @@ void usage() {
         << "  --cohort N              games evaluated per forward pass, default 256\n"
         << "  --threads N             solver workers\n"
         << "  --seed N                default 20260809\n"
+        << "  --verify-games N        compare tensors and pooled-vs-per-game EVs for N\n"
+        << "                          real games; cohort 1 also requires exact ordinary\n"
+        << "                          gameplay equality, default 0\n"
+        << "  --verify-ev-tolerance X maximum pooled-vs-per-game EV delta, default 1e-5\n"
+        << "  --verify-policy-attribution\n"
+        << "                          allow a trajectory flip only when the first changed\n"
+        << "                          greedy action is a measured near-tie\n"
+        << "  --verify-policy-tolerance X\n"
+        << "                          maximum alternative-action regret, default 2e-5\n"
         << "  --no-decidedness-pruning  brute force; use to validate the bound\n";
 }
 
@@ -125,6 +142,14 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--cohort") opt.cohort = std::stoi(next("--cohort"));
         else if (arg == "--threads") opt.threads = std::stoi(next("--threads"));
         else if (arg == "--seed") opt.seed = std::stoull(next("--seed"));
+        else if (arg == "--verify-games") opt.verify_games = std::stoi(next("--verify-games"));
+        else if (arg == "--verify-ev-tolerance") {
+            opt.verify_ev_tolerance = std::stod(next("--verify-ev-tolerance"));
+        } else if (arg == "--verify-policy-tolerance") {
+            opt.verify_policy_tolerance = std::stod(next("--verify-policy-tolerance"));
+        } else if (arg == "--verify-policy-attribution") {
+            opt.verify_policy_attribution = true;
+        }
         else if (arg == "--no-decidedness-pruning") opt.decidedness_pruning = false;
         else if (arg == "--decidedness-pruning") opt.decidedness_pruning = true;
         else if (arg == "--lucky-yams") { opt.lucky_yams = true; opt.rule_choice_set = true; }
@@ -142,6 +167,12 @@ Options parse_options(int argc, char** argv) {
     if (opt.sibling_through < 0) opt.sibling_through = opt.exact_through - 1;
     if (opt.sibling_through > opt.exact_through) {
         throw std::runtime_error("--sibling-through cannot exceed --exact-through");
+    }
+    if (opt.games < 1 || opt.cohort < 1 || opt.threads < 1 ||
+        opt.verify_games < 0 || opt.verify_games > opt.games ||
+        opt.verify_ev_tolerance <= 0.0 || opt.verify_policy_tolerance <= 0.0 ||
+        (opt.verify_policy_attribution && opt.verify_games == 0)) {
+        throw std::runtime_error("--games, --cohort and --threads must be positive");
     }
     if (opt.baseline_config.empty()) {
         opt.baseline_config =
@@ -162,6 +193,32 @@ struct GameSlot {
     explicit GameSlot(uint64_t s) : rng(s) {}
 };
 
+struct ReferenceSlot {
+    GameStateT<G> state{};
+    GameContextT<G> ctx{};
+    SolverBuffers buffers{};
+    RNG rng;
+    std::vector<float> tensor;
+    explicit ReferenceSlot(uint64_t seed)
+        : rng(seed), tensor(static_cast<size_t>(kMaxAfterstateRequests) * G::kTensorSize) {}
+};
+
+bool boards_equal(const BoardStateT<G>& a, const BoardStateT<G>& b,
+                  bool compare_terminal_player = true) {
+    if (std::memcmp(a.cells, b.cells, sizeof(a.cells)) != 0 ||
+        std::memcmp(a.coefficients, b.coefficients, sizeof(a.coefficients)) != 0 ||
+        a.cells_filled != b.cells_filled) {
+        return false;
+    }
+    return (!compare_terminal_player && is_terminal<G>(a)) ||
+           a.current_player == b.current_player;
+}
+
+bool game_states_equal(const GameStateT<G>& a, const GameStateT<G>& b) {
+    return boards_equal(a.board, b.board) &&
+           std::memcmp(a.dice, b.dice, sizeof(a.dice)) == 0 &&
+           a.rolls_left == b.rolls_left;
+}
 
 }  // namespace
 
@@ -180,7 +237,23 @@ int main(int argc, char** argv) {
         set_game_rules(rules);
 
         ModelConfig cfg = ModelTrainer::config_from_checkpoint(opt.checkpoint);
-        endgame_tool::validate_baseline_contract<G>(opt.baseline_config, cfg);
+        if (!ModelTrainer::checkpoint_has_output_activation(opt.checkpoint)) {
+            cfg.output_activation =
+                endgame_tool::load_baseline_contract(opt.baseline_config).output_activation;
+        }
+        const endgame_tool::BaselineContract baseline =
+            endgame_tool::validate_baseline_contract<G>(opt.baseline_config, cfg);
+        if (baseline.lucky_yams && *baseline.lucky_yams != opt.lucky_yams) {
+            throw std::runtime_error(
+                "requested Lucky Yams rule differs from the baseline YAML");
+        }
+        const std::string checkpoint_hash =
+            endgame_tool::file_hash(opt.checkpoint + ".model");
+        const std::string baseline_config_hash =
+            endgame_tool::file_hash(opt.baseline_config);
+        if (checkpoint_hash.size() != 16 || baseline_config_hash.size() != 16) {
+            throw std::runtime_error("internal error: provenance hash is not 16 hex digits");
+        }
         const torch::Device device =
             torch::cuda::is_available() ? torch::Device(torch::kCUDA) : torch::Device(torch::kCPU);
         ModelTrainer holder(cfg, device);
@@ -198,9 +271,27 @@ int main(int argc, char** argv) {
         std::ofstream os(partial, std::ios::binary | std::ios::trunc);
         if (!os) throw std::runtime_error("cannot write " + partial);
         endgame2v2::PositionFileHeader header;
+        header.header_size = sizeof(header);
         header.exact_through = static_cast<uint32_t>(opt.exact_through);
         header.sibling_through = static_cast<uint32_t>(opt.sibling_through);
         header.total_cells = static_cast<uint32_t>(G::kTotalCells);
+        header.tensor_version = static_cast<uint32_t>(cfg.tensor_version);
+        header.tensor_width = static_cast<uint32_t>(cfg.input_size);
+        header.lucky_yams = opt.lucky_yams ? 1 : 0;
+        header.decidedness_pruning = opt.decidedness_pruning ? 1 : 0;
+        header.seed = opt.seed;
+        header.cohort = static_cast<uint32_t>(opt.cohort);
+        header.solver_threads = static_cast<uint32_t>(opt.threads);
+        header.inference_verified_games = static_cast<uint32_t>(opt.verify_games);
+        header.exact_trajectory_verified_games =
+            opt.cohort == 1 ? static_cast<uint32_t>(opt.verify_games) : 0;
+        header.policy_attribution_verified_games = opt.verify_policy_attribution
+            ? static_cast<uint32_t>(opt.verify_games) : 0;
+        header.inference_abs_tolerance = opt.verify_ev_tolerance;
+        header.policy_regret_tolerance = opt.verify_policy_tolerance;
+        std::memcpy(header.checkpoint_hash, checkpoint_hash.c_str(), checkpoint_hash.size());
+        std::memcpy(header.baseline_config_hash, baseline_config_hash.c_str(),
+                    baseline_config_hash.size());
         header.record_count = 0;   // patched at the end
         os.write(reinterpret_cast<const char*>(&header), sizeof(header));
 
@@ -212,12 +303,23 @@ int main(int argc, char** argv) {
 
         const auto started = std::chrono::steady_clock::now();
         uint64_t written = 0, solved = 0, roots_solved = 0, solver_failures = 0;
+        uint64_t payload_digest = endgame2v2::kFnv1aOffset;
         uint64_t games_done = 0;
+        uint64_t inference_verified_turns = 0;
+        uint64_t attributed_policy_divergences = 0;
+        double max_inference_abs_delta = 0.0;
+        double max_policy_regret = 0.0;
         std::vector<float> pooled, values;
         std::vector<int> rows_per(opt.cohort), offsets(opt.cohort), placing(opt.cohort);
         // Pre-placement boards, needed to enumerate a turn's whole action set.
         std::vector<BoardStateT<G>> live_board(static_cast<size_t>(opt.cohort));
-        struct LiveRoot { BoardStateT<G> board; int horizon; uint64_t game_id; uint64_t root_id; };
+        struct LiveRoot {
+            BoardStateT<G> board;
+            BoardStateT<G> chosen_afterstate;
+            int horizon;
+            uint64_t game_id;
+            uint64_t root_id;
+        };
         uint64_t next_root_id = 1;
 
         for (int base = 0; base < opt.games && !g_stop.load(std::memory_order_relaxed);
@@ -229,12 +331,25 @@ int main(int argc, char** argv) {
             batch.reserve(static_cast<size_t>(n) * G::kTotalCells);
             std::vector<LiveRoot> live_roots;
             std::vector<std::unique_ptr<GameSlot>> slots;
+            std::vector<std::unique_ptr<ReferenceSlot>> references;
             slots.reserve(static_cast<size_t>(n));
+            references.reserve(static_cast<size_t>(n));
             for (int i = 0; i < n; ++i) {
-                auto slot = std::make_unique<GameSlot>(
-                    opt.seed + static_cast<uint64_t>(base + i) * 0x9E3779B97F4A7C15ULL);
+                const uint64_t game_seed =
+                    opt.seed + static_cast<uint64_t>(base + i) * 0x9E3779B97F4A7C15ULL;
+                auto slot = std::make_unique<GameSlot>(game_seed);
                 slot->game_id = static_cast<uint64_t>(base + i) + 1;
                 init_game<G>(slot->state, slot->ctx, slot->rng);
+                if (base + i < opt.verify_games) {
+                    auto reference = std::make_unique<ReferenceSlot>(game_seed);
+                    init_game<G>(reference->state, reference->ctx, reference->rng);
+                    if (!game_states_equal(slot->state, reference->state)) {
+                        throw std::runtime_error("trajectory verifier disagrees at game init");
+                    }
+                    references.push_back(std::move(reference));
+                } else {
+                    references.push_back(nullptr);
+                }
                 // The deepest shell's counterfactual parents are the game's
                 // opening position, which no afterstate record represents.
                 // Emit it so D_kTotalCells-1 is not left chosen-states-only.
@@ -279,14 +394,135 @@ int main(int argc, char** argv) {
                     for (int j = 0; j < rows_per[i]; ++j) {
                         slot.buffers.evs[j] = values[static_cast<size_t>(offsets[i] + j)];
                     }
+                    ReferenceSlot* verification = references[static_cast<size_t>(i)].get();
+                    endgame_tool::PolicyAttribution attribution;
+                    std::unique_ptr<GameStateT<G>> shadow_state;
+                    std::unique_ptr<GameContextT<G>> shadow_ctx;
+                    std::unique_ptr<RNG> shadow_rng;
+                    if (verification != nullptr) {
+                        shadow_state = std::make_unique<GameStateT<G>>(slot.state);
+                        shadow_ctx = std::make_unique<GameContextT<G>>(slot.ctx);
+                        shadow_rng = std::make_unique<RNG>(slot.rng);
+                        const int reference_rows = versioned_turn_prepare<G>(
+                            *shadow_state, *shadow_ctx, tables, verification->buffers,
+                            verification->tensor.data());
+                        if (reference_rows != rows_per[i]) {
+                            throw std::runtime_error(
+                                "per-game request count differs from pooled generation");
+                        }
+                        const float* pooled_rows = pooled.data() +
+                            static_cast<size_t>(offsets[i]) * G::kTensorSize;
+                        const size_t tensor_bytes = static_cast<size_t>(reference_rows) *
+                            G::kTensorSize * sizeof(float);
+                        if (std::memcmp(pooled_rows, verification->tensor.data(),
+                                        tensor_bytes) != 0) {
+                            throw std::runtime_error(
+                                "per-game tensor rows differ from pooled generation");
+                        }
+                        std::vector<float> reference_values;
+                        endgame_tool::pooled_forward<G>(
+                            holder.model_mut(), device, verification->tensor.data(),
+                            reference_rows, cfg.input_size, reference_values);
+                        double turn_max_delta = 0.0;
+                        for (int j = 0; j < reference_rows; ++j) {
+                            const double delta = std::abs(
+                                static_cast<double>(values[static_cast<size_t>(offsets[i] + j)]) -
+                                static_cast<double>(reference_values[static_cast<size_t>(j)]));
+                            turn_max_delta = std::max(turn_max_delta, delta);
+                            verification->buffers.evs[j] =
+                                reference_values[static_cast<size_t>(j)];
+                        }
+                        max_inference_abs_delta =
+                            std::max(max_inference_abs_delta, turn_max_delta);
+                        ++inference_verified_turns;
+                        if (turn_max_delta > opt.verify_ev_tolerance) {
+                            throw std::runtime_error(
+                                "pooled-vs-per-game EV delta " +
+                                std::to_string(turn_max_delta) + " exceeds tolerance " +
+                                std::to_string(opt.verify_ev_tolerance));
+                        }
+                        if (opt.verify_policy_attribution) {
+                            attribution = endgame_tool::attribute_greedy_policy_difference<G>(
+                                slot.state, slot.ctx, slot.buffers, slot.rng,
+                                *shadow_state, *shadow_ctx, verification->buffers, *shadow_rng,
+                                tables, greedy_config);
+                            max_policy_regret =
+                                std::max(max_policy_regret, attribution.max_regret);
+                            if (attribution.max_regret > opt.verify_policy_tolerance) {
+                                throw std::runtime_error(
+                                    "batch-shape policy flip has regret " +
+                                    std::to_string(attribution.max_regret) +
+                                    ", above tolerance " +
+                                    std::to_string(opt.verify_policy_tolerance));
+                            }
+                        }
+                    }
+
                     versioned_turn_finish<G>(slot.state, slot.ctx, tables, slot.buffers,
                                              greedy_config, slot.rng);
+
+                    if (verification != nullptr) {
+                        if (opt.verify_policy_attribution) {
+                            versioned_turn_finish<G>(
+                                *shadow_state, *shadow_ctx, tables, verification->buffers,
+                                greedy_config, *shadow_rng);
+                            const bool final_state_differs =
+                                !game_states_equal(slot.state, *shadow_state);
+                            if (final_state_differs && !attribution.decision_diverged) {
+                                throw std::runtime_error(
+                                    "turn diverged without an attributable greedy decision flip");
+                            }
+                            if (attribution.decision_diverged) {
+                                ++attributed_policy_divergences;
+                            }
+                        }
+                        // The actual played board must be one of the canonical
+                        // requests generated before the turn. This checks the
+                        // solver's enumerated score and board transition against
+                        // perform_placement on the chosen path.
+                        GameContextT<G> pre_context;
+                        rebuild_context_from_board<G>(live_board[static_cast<size_t>(i)],
+                                                      pre_context);
+                        bool matched_canonical = false;
+                        for (int request = 0; request < slot.buffers.request_count; ++request) {
+                            const auto canonical = exact_make_canonical_afterstate<G>(
+                                live_board[static_cast<size_t>(i)], pre_context,
+                                slot.buffers.requests[request]);
+                            if (boards_equal(canonical.board, slot.state.board,
+                                             /*compare_terminal_player=*/false)) {
+                                matched_canonical = true;
+                                break;
+                            }
+                        }
+                        if (!matched_canonical) {
+                            throw std::runtime_error(
+                                "played score/board is absent from the canonical request set "
+                                "in game " + std::to_string(slot.game_id));
+                        }
+
+                        // Cohort one has the same GEMM shape as ordinary
+                        // gameplay, so exact whole-trajectory equality remains
+                        // a useful logic assertion there. Larger cohorts use
+                        // the bounded EV + near-tie attribution checks above.
+                        if (opt.cohort == 1) {
+                            nn_play_turn<G>(holder.model_mut(), device, verification->state,
+                                            verification->ctx, tables, verification->buffers,
+                                            verification->tensor, greedy_config,
+                                            verification->rng);
+                            if (!game_states_equal(slot.state, verification->state)) {
+                                throw std::runtime_error(
+                                    "cohort-1 trajectory differs from ordinary gameplay in game " +
+                                    std::to_string(slot.game_id));
+                            }
+                        }
+                    }
                     const int horizon = G::kTotalCells - slot.state.board.cells_filled;
                     if (horizon >= 1 && horizon <= opt.sibling_through) {
                         // The whole action set of this turn gets exact labels,
                         // so the chosen afterstate is emitted as part of the
                         // sibling group rather than on its own.
-                        live_roots.push_back({live_board[static_cast<size_t>(i)], horizon,
+                        live_roots.push_back({live_board[static_cast<size_t>(i)],
+                                              slot.state.board, horizon,
                                               slot.game_id, next_root_id++});
                     } else {
                         endgame2v2::PositionRecord rec{};
@@ -340,6 +576,9 @@ int main(int argc, char** argv) {
                             failures.fetch_add(1, std::memory_order_relaxed);
                             continue;
                         }
+                        std::vector<endgame2v2::PositionRecord> group;
+                        group.reserve(ev.immediate_requests.size());
+                        int chosen_matches = 0;
                         for (const auto& req : ev.immediate_requests) {
                             endgame2v2::PositionRecord rec{};
                             rec.board = req.board;
@@ -350,9 +589,21 @@ int main(int argc, char** argv) {
                             rec.exact = 1;
                             rec.game_id = root.game_id;
                             rec.root_id = root.root_id;
-                            rec.origin = static_cast<uint8_t>(endgame2v2::Origin::kSibling);
-                            out.push_back(rec);
+                            if (boards_equal(req.board, root.chosen_afterstate)) {
+                                rec.origin =
+                                    static_cast<uint8_t>(endgame2v2::Origin::kChosen);
+                                ++chosen_matches;
+                            } else {
+                                rec.origin =
+                                    static_cast<uint8_t>(endgame2v2::Origin::kSibling);
+                            }
+                            group.push_back(rec);
                         }
+                        if (chosen_matches != 1) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                            continue;
+                        }
+                        out.insert(out.end(), group.begin(), group.end());
                     }
                 });
             }
@@ -414,6 +665,9 @@ int main(int argc, char** argv) {
                      static_cast<std::streamsize>(batch.size() *
                                                   sizeof(endgame2v2::PositionRecord)));
             if (!os) throw std::runtime_error("short write to " + opt.out);
+            payload_digest = endgame2v2::digest_bytes(
+                payload_digest, batch.data(),
+                batch.size() * sizeof(endgame2v2::PositionRecord));
             written += batch.size();
 
             const double secs =
@@ -422,9 +676,8 @@ int main(int argc, char** argv) {
             games_done = static_cast<uint64_t>(done);
             std::cout << "  games " << done << "/" << opt.games << "  positions " << written
                       << "  exact " << solved << " (" << roots_solved << " roots, "
+                      << solver_failures << " failed)  "
                       << std::fixed << std::setprecision(1)
-                      << (roots_solved ? static_cast<double>(solved) / static_cast<double>(roots_solved) : 0.0)
-                      << " siblings/root)  "
                       << secs << "s  eta "
                       << (secs / std::max(1, done) * (opt.games - done) / 60.0) << " min\n"
                       << std::flush;
@@ -448,13 +701,32 @@ int main(int argc, char** argv) {
         header.completed_games = games_done;
         header.root_count = roots_solved;
         header.solver_failures = static_cast<uint32_t>(solver_failures);
+        header.inference_verified_turns = inference_verified_turns;
+        header.attributed_policy_divergences = attributed_policy_divergences;
+        header.max_inference_abs_delta = max_inference_abs_delta;
+        header.max_policy_regret = max_policy_regret;
+        header.payload_digest = payload_digest;
+        header.corpus_digest = endgame2v2::compute_corpus_digest(header);
         os.seekp(0);
         os.write(reinterpret_cast<const char*>(&header), sizeof(header));
         os.close();
         if (!os) throw std::runtime_error("failed to finalise " + partial);
         std::filesystem::rename(partial, opt.out);
-        std::cout << "\nWrote " << written << " positions (" << solved << " exact from "
-                  << roots_solved << " complete sibling groups) to " << opt.out << "\n";
+        std::cout << "\nWrote " << written << " positions (" << solved
+                  << " exact records; " << roots_solved
+                  << " complete sibling groups) to " << opt.out << "\n";
+        if (opt.verify_games > 0) {
+            std::cout << "Verified " << inference_verified_turns << " turns from "
+                      << opt.verify_games << " games: tensors exact, max pooled-vs-per-game "
+                      << "EV delta " << max_inference_abs_delta;
+            if (opt.cohort == 1) std::cout << ", ordinary trajectories exact";
+            if (opt.verify_policy_attribution) {
+                std::cout << ", " << attributed_policy_divergences
+                          << " near-tie policy flips (max regret "
+                          << max_policy_regret << ")";
+            }
+            std::cout << "\n";
+        }
         if (solver_failures > 0) {
             std::cout << "WARNING: " << solver_failures
                       << " roots failed to solve and contributed no group\n";

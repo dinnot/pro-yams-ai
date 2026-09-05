@@ -1,0 +1,44 @@
+#cloud-config
+#
+# OPTIONAL. Paste into the OCI create-instance form under
+# "Advanced options -> Management -> Initialization script" (choose "Paste
+# cloud-init script"). Everything here is exactly what OCI-RUNBOOK.md section 2
+# tells you to run by hand -- nothing more. Skip it and run section 2 over SSH
+# if you prefer; the outcome is identical.
+#
+# What it does NOT do: clone the repo, build the image, or fetch dp_v1.bin.
+# Those need the gitignored deploy/assets/ staged from the sibling pro-yams
+# checkout, which does not exist at first boot. Sections 3-5 stay manual.
+#
+# It runs once, as root, at first boot. Watch it with:
+#     sudo tail -f /var/log/cloud-init-output.log
+#     cloud-init status --wait
+#
+# One real benefit over doing it by hand: the docker group is applied before
+# your first SSH login, so you skip the usual log-out/log-in cycle.
+
+package_update: true
+package_upgrade: false
+
+packages:
+  - ca-certificates
+  - curl
+  - git
+  - rsync
+  # Grows the root partition into a custom-sized boot volume. Usually already
+  # present on Ubuntu OCI images, but listing it is cheap insurance -- see the
+  # `df -h /` check in OCI-RUNBOOK.md section 2.
+  - cloud-guest-utils
+
+runcmd:
+  # Docker CE + the compose v2 plugin. Ubuntu's own docker.io package would also
+  # work, but tends to lag and packages compose separately.
+  - [ sh, -c, "curl -fsSL https://get.docker.com | sh" ]
+  - [ systemctl, enable, --now, docker ]
+  # Applied at boot, so the first interactive login already has it.
+  - [ usermod, -aG, docker, ubuntu ]
+  # Where dp_v1.bin lives; docker-compose.oci.yml bind-mounts it from here.
+  - [ mkdir, -p, /opt/yams-ai ]
+  - [ chown, "ubuntu:ubuntu", /opt/yams-ai ]
+
+final_message: "yams-ai host prep complete after $UPTIME s. Next: OCI-RUNBOOK.md section 3."

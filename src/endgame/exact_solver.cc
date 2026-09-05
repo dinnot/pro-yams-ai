@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "endgame/decided_bound.h"
+#include "endgame/value_perspective.h"
 #include "engine/context_rebuild.h"
 #include "engine/duel.h"
 #include "engine/placement.h"
@@ -149,11 +150,8 @@ double ExactEndgameSolverT<Traits>::value_afterstate_impl(
     rebuild_context_from_board<Traits>(board, ctx);
     const double next_player_value =
         evaluate_live_pre_roll_impl(board, ctx, recursion_depth, nullptr);
-    // Teammates share the value; only across teams does it complement. For 1v1
-    // are_teammates(p, q) is (p == q), so this is the original expression.
-    return Traits::are_teammates(perspective_player, board.current_player)
-               ? next_player_value
-               : 1.0 - next_player_value;
+    return endgame_value_for_player<Traits>(
+        next_player_value, board.current_player, perspective_player);
 }
 
 template <typename Traits>

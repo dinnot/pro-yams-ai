@@ -1,0 +1,47 @@
+# SSH tunnel from the OCI Ampere pool to the proyams.com VPS.
+#
+# Carries the same three forwards serve-and-register.sh opens for the GPU box,
+# on non-colliding VPS-side ports:
+#   reverse: VPS 127.0.0.1:60053  ->  OCI 127.0.0.1:50051  (gRPC, 1v1)
+#   reverse: VPS 127.0.0.1:60054  ->  OCI 127.0.0.1:50052  (gRPC, 2v2)
+#   forward: OCI 127.0.0.1:18300  ->  VPS 127.0.0.1:18300  (heartbeat)
+#
+# The heartbeat rides this tunnel rather than https://proyams.com on purpose:
+# it then shares fate with the gRPC path it advertises. Announcing "reachable"
+# over healthy public HTTPS while the tunnel carrying inference traffic is down
+# is exactly the failure the registry exists to prevent.
+#
+# Install:
+#   sudo cp deploy/oci/yams-tunnel.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now yams-tunnel
+#
+# The User= below must be the account holding the SSH key that ovhvps trusts.
+
+[Unit]
+Description=SSH tunnel to proyams VPS (gRPC reverse + heartbeat forward)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+# ExitOnForwardFailure: die loudly if a VPS-side port is still bound from a
+# previous run, rather than sitting there silently forwarding nothing.
+# ServerAlive*: notice a dead link within ~90 s and exit so Restart= fires --
+# without this a half-open TCP connection keeps the unit "active" while the
+# backend's calls hang.
+ExitType=simple
+ExecStart=/usr/bin/ssh -N \
+    -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=30 \
+    -o ServerAliveCountMax=3 \
+    -o StrictHostKeyChecking=accept-new \
+    -o BatchMode=yes \
+    -R 60053:127.0.0.1:50051 \
+    -R 60054:127.0.0.1:50052 \
+    -L 18300:127.0.0.1:18300 \
+    ovhvps
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

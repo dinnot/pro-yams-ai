@@ -87,7 +87,9 @@
 #include <torch/torch.h>
 
 #include "tools/endgame_position_file_2v2.h"
+#include "tools/endgame_sampling.h"
 #include "endgame/exact_solver.h"
+#include "endgame/value_perspective.h"
 #include "engine/context_rebuild.h"
 #include "engine/game_rules.h"
 #include "engine/game_traits.h"
@@ -112,6 +114,7 @@ struct PoolRecord {
     double target = 0.5;
     bool exact = false;
     uint64_t game_id = 0;
+    uint64_t root_id = 0;
     uint8_t origin = 0;
 };
 
@@ -177,6 +180,10 @@ struct Options {
     int backup_chunk = 1024;
     double learning_rate = 1e-4;
     double holdout_fraction = 0.2;
+    // Maximum exact scoring records retained per horizon. The split remains
+    // game-level; this cap is applied only after held-out games are chosen.
+    // 0 means unlimited.
+    int holdout_cap = 20000;
     uint64_t seed = 1701;
     bool lucky_yams = true;
     bool rule_choice_set = false;
@@ -215,6 +222,8 @@ void usage() {
         << "  --learning-rate X         default 0.0001\n"
         << "  --eval-every-shells N     score held-out exact labels, default 10\n"
         << "  --holdout-fraction X      exact records reserved for scoring, default 0.2\n"
+        << "  --holdout-cap N           exact scoring records per horizon, default 20000;\n"
+        << "                            0 = unlimited\n"
         << "  --backup-chunk N          positions per backup batch, default 1024\n"
         << "  --tensor-threads N        materialisation/backup workers\n"
         << "  --seed N                  default 1701\n"
@@ -254,6 +263,7 @@ Options parse_options(int argc, char** argv) {
         else if (arg == "--learning-rate") opt.learning_rate = std::stod(next("--learning-rate"));
         else if (arg == "--eval-every-shells") opt.eval_every_shells = std::stoi(next("--eval-every-shells"));
         else if (arg == "--holdout-fraction") opt.holdout_fraction = std::stod(next("--holdout-fraction"));
+        else if (arg == "--holdout-cap") opt.holdout_cap = std::stoi(next("--holdout-cap"));
         else if (arg == "--backup-chunk") opt.backup_chunk = std::stoi(next("--backup-chunk"));
         else if (arg == "--tensor-threads") opt.tensor_threads = std::stoi(next("--tensor-threads"));
         else if (arg == "--seed") opt.seed = std::stoull(next("--seed"));
@@ -277,7 +287,8 @@ Options parse_options(int argc, char** argv) {
     }
     if (opt.shell_to < opt.shell_from || opt.shell_to >= G::kTotalCells ||
         opt.positions_per_horizon < 1 || opt.steps_per_round < 1 || opt.batch_size < 4 ||
-        opt.learning_rate <= 0.0 || opt.holdout_fraction < 0.0 || opt.holdout_fraction > 0.5) {
+        opt.learning_rate <= 0.0 || opt.holdout_fraction < 0.0 || opt.holdout_fraction > 0.5 ||
+        opt.holdout_cap < 0) {
         throw std::runtime_error("sweep arguments are out of range");
     }
     if (opt.baseline_config.empty()) {
@@ -289,6 +300,7 @@ Options parse_options(int argc, char** argv) {
 
 struct Entry {
     uint64_t game_id = 0;
+    uint64_t root_id = 0;
     bool counterfactual = false;
     BoardStateT<G> board{};
     int8_t perspective_player = 0;
@@ -399,9 +411,14 @@ uint64_t buffer_fingerprint(const Options& opt, const std::string& pool_identity
     mix_i(opt.no_backup ? 1 : 0);
     mix(&opt.max_games, sizeof(opt.max_games));
     mix(&opt.counterfactual_share, sizeof(opt.counterfactual_share));
+    mix_i(opt.steps_per_round);
+    mix_i(opt.batch_size);
+    mix(&opt.learning_rate, sizeof(opt.learning_rate));
+    mix_i(opt.backup_chunk);
     mix_i(input_size);
     mix(&opt.seed, sizeof(opt.seed));
     mix(&opt.holdout_fraction, sizeof(opt.holdout_fraction));
+    mix_i(opt.holdout_cap);
     mix_i(opt.lucky_yams ? 1 : 0);
     return h;
 }
@@ -508,11 +525,28 @@ int main(int argc, char** argv) {
             cfg.output_activation =
                 endgame_tool::load_baseline_contract(opt.baseline_config).output_activation;
         }
+        const endgame_tool::BaselineContract baseline =
+            endgame_tool::validate_baseline_contract<G>(opt.baseline_config, cfg);
+        if (baseline.lucky_yams && *baseline.lucky_yams != opt.lucky_yams) {
+            throw std::runtime_error(
+                "requested Lucky Yams rule differs from the baseline YAML");
+        }
+        const std::string checkpoint_hash =
+            endgame_tool::file_hash(opt.checkpoint + ".model");
+        const std::string baseline_config_hash =
+            endgame_tool::file_hash(opt.baseline_config);
+        if (checkpoint_hash.size() != 16 || baseline_config_hash.size() != 16) {
+            throw std::runtime_error("internal error: provenance hash is not 16 hex digits");
+        }
         const torch::Device device =
             torch::cuda::is_available() ? torch::Device(torch::kCUDA) : torch::Device(torch::kCPU);
+        // A sweep is a new optimisation run. Restoring the baseline's Adam
+        // moments (and its decayed LR) silently couples the experiment to the
+        // baseline training history and used to make --learning-rate a no-op.
+        // Resume checkpoints below still restore optimizer state strictly.
+        cfg.learning_rate = opt.learning_rate;
         ModelTrainer student(cfg, device);
-        int step = 0; double temperature = 0.0, epsilon = 0.0;
-        student.load_checkpoint(opt.checkpoint, step, temperature, epsilon, true);
+        student.load_weights(opt.checkpoint);
         ModelTrainer teacher(cfg, device);
         teacher.load_weights(opt.checkpoint);
         teacher.model_mut().eval();
@@ -527,6 +561,7 @@ int main(int argc, char** argv) {
         // seed) are satisfied by construction here.
         std::vector<PoolRecord> pool_records;
         std::string identity;
+        endgame2v2::PositionFileHeader corpus_header;
         {
             std::ifstream is(opt.positions, std::ios::binary);
             if (!is) throw std::runtime_error("cannot read " + opt.positions);
@@ -548,8 +583,42 @@ int main(int argc, char** argv) {
                     "constrains the ranking at one point per decision and produced a network "
                     "115 ELO worse despite better endgame MAE. Regenerate with endgame_gen_2v2.");
             }
+            if (header.magic == endgame2v2::kPositionFileMagicV3) {
+                throw std::runtime_error(
+                    opt.positions + " is a v3 position file: its inference stride is fixed, "
+                    "but it does not record checkpoint/rule/tensor provenance or a payload "
+                    "digest. Regenerate with the provenance-complete generator.");
+            }
             if (header.magic != endgame2v2::kPositionFileMagic) {
                 throw std::runtime_error(opt.positions + " is not a 2v2 position file");
+            }
+            if (header.schema_version != endgame2v2::kPositionFileSchemaVersion ||
+                header.header_size != sizeof(header)) {
+                throw std::runtime_error(opt.positions +
+                    " has an unsupported or internally inconsistent header layout");
+            }
+            if (header.corpus_digest == 0 ||
+                endgame2v2::compute_corpus_digest(header) != header.corpus_digest) {
+                throw std::runtime_error(opt.positions +
+                    " corpus digest does not match its provenance header");
+            }
+            if (header.rules_version != endgame2v2::kRulesVersion ||
+                header.lucky_yams > 1 ||
+                static_cast<bool>(header.lucky_yams) != opt.lucky_yams) {
+                throw std::runtime_error(opt.positions +
+                    " was generated under a different or unsupported rules contract");
+            }
+            if (header.tensor_version != static_cast<uint32_t>(cfg.tensor_version) ||
+                header.tensor_width != static_cast<uint32_t>(cfg.input_size)) {
+                throw std::runtime_error(opt.positions +
+                    " tensor version/width does not match the sweep checkpoint");
+            }
+            if (header.checkpoint_hash[16] != '\0' ||
+                header.baseline_config_hash[16] != '\0' ||
+                std::string(header.checkpoint_hash) != checkpoint_hash ||
+                std::string(header.baseline_config_hash) != baseline_config_hash) {
+                throw std::runtime_error(opt.positions +
+                    " was not generated by this checkpoint and baseline configuration");
             }
             // Structural validation, all of it required rather than advisory.
             // A corpus is expensive and a subtly wrong one costs far more than
@@ -603,11 +672,15 @@ int main(int argc, char** argv) {
             pool_records.reserve(static_cast<size_t>(count));
             std::vector<endgame2v2::PositionRecord> chunk(65536);
             uint64_t read_total = 0;
+            uint64_t payload_digest = endgame2v2::kFnv1aOffset;
             while (read_total < count) {
                 const uint64_t want = std::min<uint64_t>(chunk.size(), count - read_total);
                 is.read(reinterpret_cast<char*>(chunk.data()),
                         static_cast<std::streamsize>(want * sizeof(endgame2v2::PositionRecord)));
                 if (!is) throw std::runtime_error("position file truncated");
+                payload_digest = endgame2v2::digest_bytes(
+                    payload_digest, chunk.data(),
+                    static_cast<size_t>(want) * sizeof(endgame2v2::PositionRecord));
                 for (uint64_t i = 0; i < want; ++i) {
                     const auto& r = chunk[static_cast<size_t>(i)];
                     if (opt.max_games != 0 && r.game_id > opt.max_games) continue;
@@ -618,13 +691,22 @@ int main(int argc, char** argv) {
                     out.target = r.target;
                     out.exact = r.exact != 0;
                     out.game_id = r.game_id;
+                    out.root_id = r.root_id;
                     out.origin = r.origin;
                     pool_records.push_back(out);
                 }
                 read_total += want;
             }
-            identity = opt.positions + "|K" + std::to_string(header.exact_through) +
+            if (payload_digest != header.payload_digest) {
+                throw std::runtime_error(
+                    opt.positions + " payload digest mismatch: expected " +
+                    endgame_tool::hex_u64(header.payload_digest) + ", got " +
+                    endgame_tool::hex_u64(payload_digest));
+            }
+            identity = checkpoint_hash + "|" + endgame_tool::hex_u64(header.corpus_digest) +
+                       "|K" + std::to_string(header.exact_through) +
                        "|S" + std::to_string(header.sibling_through);
+            corpus_header = header;
             if (static_cast<int>(header.exact_through) < opt.exact_through) {
                 throw std::runtime_error(
                     "--exact-through " + std::to_string(opt.exact_through) +
@@ -676,10 +758,13 @@ int main(int argc, char** argv) {
                 if (h < 1 || h > opt.shell_to) continue;
                 Entry e;
                 e.game_id = record.game_id;
+                e.root_id = record.root_id;
                 e.board = record.board;
                 e.perspective_player = record.perspective_player;
                 e.target = record.target;
                 e.exact = record.exact;
+                e.counterfactual =
+                    record.origin == static_cast<uint8_t>(endgame2v2::Origin::kSibling);
                 if (holdout_games.count(record.game_id) != 0) {
                     // Exact records from a held-out game are the scoring set;
                     // its non-exact records are simply discarded so no position
@@ -696,6 +781,21 @@ int main(int argc, char** argv) {
                     candidates[h].push_back(e);
                 }
             }
+
+            // Limit scoring memory and evaluation cost without weakening the
+            // game-level isolation above. A per-horizon RNG makes the retained
+            // set reproducible and prevents changing one horizon's population
+            // from perturbing every later horizon.
+            if (opt.holdout_cap > 0) {
+                for (auto& [h, list] : holdout) {
+                    std::mt19937_64 holdout_rng(
+                        opt.seed ^ 0x484f4c444f555455ULL ^ static_cast<uint64_t>(h));
+                    std::shuffle(list.begin(), list.end(), holdout_rng);
+                    const size_t cap = static_cast<size_t>(opt.holdout_cap);
+                    if (list.size() > cap) list.resize(cap);
+                }
+            }
+
             // Index parents by horizon in ONE pass. The previous code rescanned
             // the whole corpus for every shell -- O(shells x records), which is
             // 1.3e9 comparisons at 12k games and 8.2e9 at 80k, single-threaded
@@ -782,19 +882,6 @@ int main(int argc, char** argv) {
             }
             for (auto& [h, list] : candidates) {
                 std::shuffle(list.begin(), list.end(), rng);
-                // Capped: the fraction is of the candidate pool, which at
-                // D_1..D_7 is millions of records. Scoring all of them every
-                // eval costs far more than it buys -- 20k per horizon already
-                // gives a +/-0.0002 standard error on MAE.
-                constexpr size_t kMaxHoldoutPerHorizon = 20000;
-                // Hold out only genuinely exact entries, whatever --shell-from
-                // is. Keyed off the label, not the horizon, so a sweep started
-                // deeper cannot silently score opinions as truth.
-                // The holdout was already taken by GAME above, so nothing is
-                // carved out of the candidate list here. Cap the scoring set so
-                // an eval stays cheap.
-                constexpr size_t kUnusedHoldoutCap = 0;
-                (void)kUnusedHoldoutCap;
                 // Exact horizons get their own, larger cap: those labels are
                 // ground truth and cost 51.9 solver core-hours, so they are
                 // worth over-representing. But NOT without limit -- taking all
@@ -809,33 +896,25 @@ int main(int argc, char** argv) {
                                        ? exact_cap
                                        : static_cast<size_t>(opt.positions_per_horizon);
                 if (h <= opt.exact_through || cf_share_final <= 0.0) {
-                    for (size_t i = 0; i < list.size() && buffer[h].size() < cap; ++i) {
-                        buffer[h].push_back(list[i]);
+                    if (h <= opt.exact_through) {
+                        buffer[h] = endgame_tool::sample_complete_groups(
+                            list, cap, [](const Entry& e) { return e.root_id; });
+                    } else {
+                        for (size_t i = 0; i < list.size() && buffer[h].size() < cap; ++i) {
+                            buffer[h].push_back(list[i]);
+                        }
                     }
                 } else {
                     // Explicit per-origin quotas. Shuffling a 50/50 candidate
                     // pool and taking the first N gives only an approximate
                     // ratio; the sweep should not have a sampling-noise knob
                     // where it means to have a design parameter.
-                    const size_t want_cf_final =
-                        static_cast<size_t>(cf_share_final * static_cast<double>(cap));
-                    size_t took_cf = 0, took_on = 0;
-                    for (const Entry& e : list) {
-                        if (buffer[h].size() >= cap) break;
-                        if (e.counterfactual) {
-                            if (took_cf >= want_cf_final) continue;
-                            ++took_cf;
-                        } else {
-                            if (took_on >= cap - want_cf_final) continue;
-                            ++took_on;
-                        }
-                        buffer[h].push_back(e);
-                    }
-                    // Backfill from whichever side had slack.
-                    for (const Entry& e : list) {
-                        if (buffer[h].size() >= cap) break;
-                        buffer[h].push_back(e);
-                    }
+                    const size_t target_size = std::min(cap, list.size());
+                    const size_t want_cf_final = static_cast<size_t>(
+                        cf_share_final * static_cast<double>(target_size));
+                    buffer[h] = endgame_tool::sample_with_origin_quota(
+                        list, cap, want_cf_final,
+                        [](const Entry& e) { return e.counterfactual; });
                 }
             }
         }
@@ -956,11 +1035,84 @@ int main(int argc, char** argv) {
         };
 
         Json report;
-        report["tool"] = "endgame_sweep";
+        report["schema_version"] = 2;
+        report["tool"] = "endgame_sweep_2v2";
         report["git"] = endgame_tool::git_identity();
         report["input_checkpoint"] = std::filesystem::absolute(opt.checkpoint).string();
+        report["input_checkpoint_hash"] =
+            Json{{"algorithm", "fnv1a64"}, {"value", checkpoint_hash}};
+        report["baseline_config"] = std::filesystem::absolute(opt.baseline_config).string();
+        report["baseline_config_hash"] =
+            Json{{"algorithm", "fnv1a64"}, {"value", baseline_config_hash}};
         report["positions"] = std::filesystem::absolute(opt.positions).string();
-        report["positions_per_horizon"] = opt.positions_per_horizon;
+        report["corpus"] = Json{
+            {"schema_version", corpus_header.schema_version},
+            {"corpus_digest", Json{{"algorithm", "fnv1a64"},
+                                    {"value", endgame_tool::hex_u64(
+                                         corpus_header.corpus_digest)}}},
+            {"payload_digest", Json{{"algorithm", "fnv1a64"},
+                                     {"value", endgame_tool::hex_u64(
+                                          corpus_header.payload_digest)}}},
+            {"checkpoint_hash", std::string(corpus_header.checkpoint_hash)},
+            {"baseline_config_hash", std::string(corpus_header.baseline_config_hash)},
+            {"tensor_version", corpus_header.tensor_version},
+            {"tensor_width", corpus_header.tensor_width},
+            {"rules_version", corpus_header.rules_version},
+            {"lucky_yams", static_cast<bool>(corpus_header.lucky_yams)},
+            {"seed", corpus_header.seed},
+            {"cohort", corpus_header.cohort},
+            {"solver_threads", corpus_header.solver_threads},
+            {"inference_verified_games", corpus_header.inference_verified_games},
+            {"exact_trajectory_verified_games",
+             corpus_header.exact_trajectory_verified_games},
+            {"policy_attribution_verified_games",
+             corpus_header.policy_attribution_verified_games},
+            {"inference_verified_turns", corpus_header.inference_verified_turns},
+            {"attributed_policy_divergences",
+             corpus_header.attributed_policy_divergences},
+            {"inference_abs_tolerance", corpus_header.inference_abs_tolerance},
+            {"policy_regret_tolerance", corpus_header.policy_regret_tolerance},
+            {"max_inference_abs_delta", corpus_header.max_inference_abs_delta},
+            {"max_policy_regret", corpus_header.max_policy_regret},
+            {"decidedness_pruning", static_cast<bool>(corpus_header.decidedness_pruning)},
+            {"requested_games", corpus_header.requested_games},
+            {"completed_games", corpus_header.completed_games},
+            {"record_count", corpus_header.record_count},
+            {"root_count", corpus_header.root_count},
+            {"solver_failures", corpus_header.solver_failures},
+            {"sibling_through", corpus_header.sibling_through},
+            {"exact_through", corpus_header.exact_through}};
+        report["model"] = Json{{"game_variant", cfg.game_variant},
+                                 {"tensor_version", cfg.tensor_version},
+                                 {"input_width", cfg.input_size},
+                                 {"architecture", cfg.architecture},
+                                 {"hidden_layers", cfg.hidden_layers},
+                                 {"hidden_width", cfg.hidden_width},
+                                 {"output_activation", cfg.output_activation},
+                                 {"loss_function", baseline.loss_function}};
+        report["options"] = Json{
+            {"positions_per_horizon", opt.positions_per_horizon},
+            {"exact_cap", opt.exact_cap},
+            {"shell_from", opt.shell_from},
+            {"exact_through", opt.exact_through},
+            {"shell_to", opt.shell_to},
+            {"backup_to", opt.backup_to},
+            {"retention_only", opt.retention_only},
+            {"no_backup", opt.no_backup},
+            {"allow_incomplete_corpus", opt.allow_incomplete},
+            {"max_games", opt.max_games},
+            {"counterfactual_share", opt.counterfactual_share},
+            {"steps_per_round", opt.steps_per_round},
+            {"batch_size", opt.batch_size},
+            {"eval_every_shells", opt.eval_every_shells},
+            {"tensor_threads", opt.tensor_threads},
+            {"backup_chunk", opt.backup_chunk},
+            {"learning_rate", opt.learning_rate},
+            {"holdout_fraction", opt.holdout_fraction},
+            {"holdout_cap", opt.holdout_cap},
+            {"seed", opt.seed},
+            {"lucky_yams", opt.lucky_yams},
+            {"resume", opt.resume}};
         report["buffer_positions"] = total;
         report["holdout_positions"] = hold_total;
         report["initial_holdout_mae"] = score_holdout();
@@ -1091,9 +1243,13 @@ int main(int argc, char** argv) {
                     for (int c = 0; c < local.request_count; ++c) {
                         local.evs[c] = child_vals[off[j] + c];
                     }
+                    const double mover_value = solver_compute_pre_roll_ev<G>(
+                        slice[begin + j].board, ctx, tables, local);
                     backed[j] = std::clamp(
-                        1.0 - solver_compute_pre_roll_ev<G>(slice[begin + j].board, ctx,
-                                                                  tables, local),
+                        endgame_value_for_player<G>(
+                            mover_value,
+                            slice[begin + j].board.current_player,
+                            slice[begin + j].perspective_player),
                         0.0, 1.0);
                 });
                 for (size_t j = 0; j < span; ++j) {

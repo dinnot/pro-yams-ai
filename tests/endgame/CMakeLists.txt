@@ -4,6 +4,10 @@ add_executable(endgame_tests
     exact_solver_test.cc
     pooled_inference_test.cc
     chosen_path_equivalence_test.cc
+    exact_solver_2v2_oracle_test.cc
+    endgame_sampling_test.cc
+    position_file_2v2_test.cc
+    policy_attribution_test.cc
 )
 # engine's tensor implementation uses solver DP helpers, while solver also
 # depends on engine. Rescan the two static archives for this tensor test.
@@ -32,6 +36,35 @@ if(EXISTS "${ENDGAME_DP_CACHE}")
              COMMAND endgame_tests
                      --gtest_filter=*CanonicalStoredTensorMatchesRequestTensor*)
     set_tests_properties(endgame_tensor_equivalence_with_dp PROPERTIES
+        ENVIRONMENT "PRO_YAMS_NO_DP=;DP_TABLES_CACHE=${ENDGAME_DP_CACHE};OMP_WAIT_POLICY=passive;OMP_NUM_THREADS=1"
+    )
+endif()
+
+# Real 2v2 trajectory/file gate. Conditional for the same reason as the 1v1
+# integration fixture below: trained checkpoints and the 3.2-GiB DP cache are
+# local artifacts, not source-controlled test inputs. When present, this checks
+# pooled-vs-ordinary gameplay, canonical chosen afterstates, provenance,
+# payload/header digests, origin marking and whole sibling-group structure.
+set(ENDGAME_2V2_FIXTURE_CHECKPOINT
+    ${CMAKE_SOURCE_DIR}/checkpoints/2v2/mlp-512/selfplay3/checkpoint_step_450000)
+set(ENDGAME_2V2_FIXTURE_CONFIG
+    ${CMAKE_SOURCE_DIR}/checkpoints/2v2/mlp-512/selfplay3/config.yaml)
+if(EXISTS "${ENDGAME_2V2_FIXTURE_CHECKPOINT}.model" AND
+   EXISTS "${ENDGAME_2V2_FIXTURE_CONFIG}" AND
+   EXISTS "${ENDGAME_DP_CACHE}")
+    add_test(
+        NAME endgame_2v2_small_gate
+        COMMAND ${CMAKE_COMMAND}
+            -DGEN=$<TARGET_FILE:endgame_gen_2v2>
+            -DVERIFY=$<TARGET_FILE:endgame_verify_2v2>
+            -DCHECKPOINT=${ENDGAME_2V2_FIXTURE_CHECKPOINT}
+            -DCONFIG=${ENDGAME_2V2_FIXTURE_CONFIG}
+            -DWORK=${CMAKE_CURRENT_BINARY_DIR}/generator_2v2_gate_artifacts
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/generator_2v2_gate_test.cmake
+    )
+    set_tests_properties(endgame_2v2_small_gate PROPERTIES
+        RUN_SERIAL TRUE
+        LABELS "integration"
         ENVIRONMENT "PRO_YAMS_NO_DP=;DP_TABLES_CACHE=${ENDGAME_DP_CACHE};OMP_WAIT_POLICY=passive;OMP_NUM_THREADS=1"
     )
 endif()

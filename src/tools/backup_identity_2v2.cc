@@ -2,7 +2,8 @@
 // backup_identity_2v2 — is the sweep's backup target correct for four seats?
 //
 // The sweep labels a swept shell with
-//     target(S) = 1 - solver_compute_pre_roll_ev(S, children evaluated by the net)
+//     target(S) = team_convert(solver_compute_pre_roll_ev(
+//         S, children evaluated by the net), mover, stored_perspective)
 // which is meant to be exactly one ply of the same recursion the exact solver
 // performs. So there is an identity that must hold:
 //
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include "endgame/exact_solver.h"
+#include "endgame/value_perspective.h"
 #include "engine/board_init.h"
 #include "engine/context_rebuild.h"
 #include "engine/game_flow.h"
@@ -105,8 +107,10 @@ int main() {
                     child_solver.value_afterstate(child.board, child.perspective_player);
             }
 
-            const double backed =
-                1.0 - solver_compute_pre_roll_ev<G>(parent, ctx, tables, *buffers);
+            const double mover_value =
+                solver_compute_pre_roll_ev<G>(parent, ctx, tables, *buffers);
+            const double backed = endgame_value_for_player<G>(
+                mover_value, parent.current_player, placer);
 
             const double d = std::fabs(backed - exact_parent);
             if (d > 1e-6) { ++bad; worst = std::max(worst, d); }

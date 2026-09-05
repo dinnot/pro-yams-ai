@@ -1,0 +1,64 @@
+# OCI Ampere A1 (aarch64) pool -- both variants in *real* DP mode.
+#
+# Differences from the stock docker-compose.yml (which runs the VPS's distilled
+# pools) and why each one is needed:
+#
+#   DP_MODE: real + the /data mount
+#       The whole point of this box: 12 GB of Always Free RAM is enough to hold
+#       the 3.34 GiB dense table resident (measured: both pools together are
+#       ~5.3 GiB, see OCI-RUNBOOK.md §0). Both services mount the SAME file, and
+#       the loader mmaps it MAP_SHARED read-only -- so the kernel backs both
+#       processes with one set of physical pages. Resident cost for the table is
+#       ~3.34 GiB TOTAL, not per-pool, even though `docker stats` will attribute
+#       it to each container. The ~1 GiB of per-process heap tables DOES scale
+#       per pool.
+#
+#   network_mode: host
+#       The heartbeat has to reach the SSH tunnel's -L forward, which binds on
+#       the *host's* 127.0.0.1:18300. Inside a bridge-network container,
+#       127.0.0.1 is the container's own loopback and that forward is
+#       unreachable. Host networking also lets the reverse tunnel dial
+#       127.0.0.1:5005x directly. (With network_mode: host, `ports:` is ignored
+#       by design -- the server binds the host port itself.)
+#
+#   ADVERTISE_ADDR: 127.0.0.1:6005{3,4}
+#       What the backend is told to dial: the VPS-side end of the reverse
+#       tunnel. NOT this box's address -- the backend never routes to OCI
+#       directly. 60053/60054 deliberately avoid 60051/60052, which the home GPU
+#       box already binds via serve-and-register.sh.
+#
+# Start:  docker compose -f docker-compose.oci.yml up -d
+# See deploy/OCI-RUNBOOK.md for the full procedure.
+
+services:
+  yams-1v1:
+    image: yams-ai:cpu
+    network_mode: host
+    environment:
+      VARIANT: "1v1"
+      PORT: "50051"
+      DP_MODE: "real"
+      DEVICE: "cpu"
+      DP_REAL_CACHE: "/data/dp_v1.bin"
+      BACKEND_URL: "http://127.0.0.1:18300"
+      ADVERTISE_ADDR: "127.0.0.1:60053"
+      INSTANCE_ID: "oci-1v1"
+    volumes:
+      - /opt/yams-ai/dp_v1.bin:/data/dp_v1.bin:ro
+    restart: unless-stopped
+
+  yams-2v2:
+    image: yams-ai:cpu
+    network_mode: host
+    environment:
+      VARIANT: "2v2"
+      PORT: "50052"
+      DP_MODE: "real"
+      DEVICE: "cpu"
+      DP_REAL_CACHE: "/data/dp_v1.bin"
+      BACKEND_URL: "http://127.0.0.1:18300"
+      ADVERTISE_ADDR: "127.0.0.1:60054"
+      INSTANCE_ID: "oci-2v2"
+    volumes:
+      - /opt/yams-ai/dp_v1.bin:/data/dp_v1.bin:ro
+    restart: unless-stopped

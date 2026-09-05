@@ -196,7 +196,7 @@ target_include_directories(endgame_decided_probe PRIVATE ${CMAKE_SOURCE_DIR}/src
 # 2v2 sweep. Both are built for Yams2v2 so the board layout is shared.
 add_executable(endgame_gen_2v2 endgame_gen_2v2.cc)
 target_link_libraries(endgame_gen_2v2 PRIVATE
-    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    endgame eval model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
     ${TORCH_LIBRARIES}
 )
 target_include_directories(endgame_gen_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -207,6 +207,19 @@ target_link_libraries(endgame_sweep_2v2 PRIVATE
     ${TORCH_LIBRARIES}
 )
 target_include_directories(endgame_sweep_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(backup_quality_2v2 backup_quality_2v2.cc)
+target_link_libraries(backup_quality_2v2 PRIVATE
+    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    ${TORCH_LIBRARIES}
+)
+target_include_directories(backup_quality_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(endgame_verify_2v2 endgame_verify_2v2.cc)
+target_link_libraries(endgame_verify_2v2 PRIVATE
+    model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json ${TORCH_LIBRARIES}
+)
+target_include_directories(endgame_verify_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
 add_executable(tensor_equiv_2v2 tensor_equiv_2v2.cc)
 target_link_libraries(tensor_equiv_2v2 PRIVATE endgame engine solver)
@@ -220,4 +233,48 @@ add_executable(backup_identity_2v2 backup_identity_2v2.cc)
 target_link_libraries(backup_identity_2v2 PRIVATE endgame engine solver)
 target_include_directories(backup_identity_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
+add_executable(batchfp_probe batchfp_probe.cc)
+target_link_libraries(batchfp_probe PRIVATE model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json ${TORCH_LIBRARIES})
+target_include_directories(batchfp_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
+add_executable(search_headroom_2v2 search_headroom_2v2.cc)
+target_link_libraries(search_headroom_2v2 PRIVATE
+    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    ${TORCH_LIBRARIES}
+)
+target_include_directories(search_headroom_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(endgame_policy_regret_2v2 endgame_policy_regret_2v2.cc)
+target_include_directories(endgame_policy_regret_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(endgame_policy_regret_1v1 endgame_policy_regret_1v1.cc)
+target_link_libraries(endgame_policy_regret_1v1 PRIVATE endgame engine solver nlohmann_json::nlohmann_json)
+target_include_directories(endgame_policy_regret_1v1 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(error_decomposition_2v2 error_decomposition_2v2.cc)
+target_link_libraries(error_decomposition_2v2 PRIVATE
+    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    ${TORCH_LIBRARIES}
+)
+target_include_directories(error_decomposition_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(search_vs_exact_2v2 search_vs_exact_2v2.cc)
+target_link_libraries(search_vs_exact_2v2 PRIVATE
+    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    ${TORCH_LIBRARIES}
+)
+target_include_directories(search_vs_exact_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(ensemble_regret_2v2 ensemble_regret_2v2.cc)
+target_link_libraries(ensemble_regret_2v2 PRIVATE
+    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    ${TORCH_LIBRARIES}
+)
+target_include_directories(ensemble_regret_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(model_soup_2v2 model_soup_2v2.cc)
+target_link_libraries(model_soup_2v2 PRIVATE
+    endgame model engine solver yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json
+    ${TORCH_LIBRARIES}
+)
+target_include_directories(model_soup_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
