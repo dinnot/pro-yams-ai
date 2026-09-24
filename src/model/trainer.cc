@@ -22,13 +22,30 @@
 
 ModelTrainer::ModelTrainer(const ModelConfig& config, torch::Device device)
     : device_(device), config_(config) {
+    if ((config.loss_function == "margin_ce") != (config.architecture == "margin_distribution"))
+        throw std::invalid_argument("margin_ce and margin_distribution must be used together");
+    if (config.unclipped_regression_targets &&
+        (config.loss_function != "mse" || config.output_activation != "sigmoid"))
+        throw std::invalid_argument("unclipped returns require sigmoid MSE regression");
+    if (!std::isfinite(config.auxiliary_duel_weight) || config.auxiliary_duel_weight < 0 ||
+        (config.auxiliary_duel_weight > 0 && (config.game_variant != kGameVariant1v1 ||
+          config.output_activation != "sigmoid" || config.loss_function != "bce")))
+        throw std::invalid_argument("auxiliary duel loss requires finite nonnegative weight and 1v1 sigmoid/BCE");
     model_ = std::make_shared<ProYamsNet>(config);
     initialize_weights(*model_);
     model_->to(device_);
     model_->train();
 
+    auto parameters = model_->parameters();
+    if (config.auxiliary_duel_weight > 0) {
+        auxiliary_duel_head_ = torch::nn::Linear(config.hidden_width, 6);
+        torch::nn::init::zeros_(auxiliary_duel_head_->weight);
+        torch::nn::init::zeros_(auxiliary_duel_head_->bias);
+        auxiliary_duel_head_->to(device_);
+        for (const auto& parameter : auxiliary_duel_head_->parameters()) parameters.push_back(parameter);
+    }
     optimizer_ = std::make_unique<torch::optim::Adam>(
-        model_->parameters(),
+        parameters,
         torch::optim::AdamOptions(config.learning_rate)
     );
     learning_rate_ = config.learning_rate;
@@ -42,8 +59,14 @@ ModelTrainer::ModelTrainer(const ModelConfig& config, torch::Device device)
 }
 
 double ModelTrainer::train_step(const float* states, const double* targets,
-                                  int batch_size) {
+                                  int batch_size, const float* auxiliary_duel_targets) {
     assert(batch_size > 0);
+    if (config_.auxiliary_duel_weight > 0 && !auxiliary_duel_targets)
+        throw std::invalid_argument("missing terminal column targets for auxiliary training");
+    if (config_.auxiliary_duel_weight > 0)
+        for (int i = 0; i < batch_size*6; ++i)
+            if (!std::isfinite(auxiliary_duel_targets[i]) || auxiliary_duel_targets[i] < -1 || auxiliary_duel_targets[i] > 1)
+                throw std::invalid_argument("auxiliary column target must be finite and in [-1,1]");
     model_->train();
 
 #ifdef PRO_YAMS_CUDA_STREAMS
@@ -79,6 +102,9 @@ double ModelTrainer::train_step(const float* states, const double* targets,
         pinned_target_buffer_ = torch::empty(
             {batch_size, 1},
             torch::TensorOptions().dtype(torch::kFloat32).pinned_memory(device_.is_cuda()));
+        if (config_.auxiliary_duel_weight > 0)
+            pinned_auxiliary_buffer_ = torch::empty({batch_size, 6},
+                torch::TensorOptions().dtype(torch::kFloat32).pinned_memory(device_.is_cuda()));
         pinned_capacity_ = batch_size;
     }
     auto state_view  = pinned_state_buffer_.narrow(0, 0, batch_size);
@@ -92,6 +118,12 @@ double ModelTrainer::train_step(const float* states, const double* targets,
         float* tptr = target_view.data_ptr<float>();
         for (int i = 0; i < batch_size; ++i) {
             float val = static_cast<float>(targets[i]);
+            if (config_.unclipped_regression_targets || config_.loss_function == "margin_ce") {
+                if (!std::isfinite(val))
+                    throw std::invalid_argument("nonfinite corrected regression target");
+                tptr[i] = val;
+                continue;
+            }
             if (std::isnan(val)) val = use_tanh ? 0.0f : 0.5f;
             tptr[i] = use_tanh ? std::max(-1.0f, std::min(1.0f, val))
                                : std::max( 0.0f, std::min(1.0f, val));
@@ -111,7 +143,22 @@ double ModelTrainer::train_step(const float* states, const double* targets,
     const bool use_bce = (config_.loss_function != "mse");
     torch::Tensor prediction;
     torch::Tensor loss;
-    if (use_bce) {
+    if (config_.loss_function == "margin_ce") {
+        loss = model_->margin_distribution_loss(model_->forward_margin_logits(state_tensor),target_tensor);
+        if (config_.debug_mode && training_step_ % 1000 == 0)
+            prediction = model_->forward(state_tensor);
+    } else if (config_.auxiliary_duel_weight > 0) {
+        auto auxiliary_view = pinned_auxiliary_buffer_.narrow(0, 0, batch_size);
+        std::memcpy(auxiliary_view.data_ptr<float>(), auxiliary_duel_targets,
+                    static_cast<size_t>(batch_size)*6*sizeof(float));
+        auto auxiliary_tensor = auxiliary_view.to(device_, /*non_blocking=*/true);
+        auto features = model_->forward_features(state_tensor);
+        auto logits = model_->logits_from_features(features);
+        prediction = torch::sigmoid(logits);
+        const auto auxiliary_prediction = torch::tanh(auxiliary_duel_head_->forward(features));
+        loss = torch::binary_cross_entropy_with_logits(logits, target_tensor)
+            + config_.auxiliary_duel_weight*torch::mse_loss(auxiliary_prediction, auxiliary_tensor);
+    } else if (use_bce) {
         auto logits = model_->forward_logits(state_tensor);
         loss = torch::binary_cross_entropy_with_logits(logits, target_tensor);
         if (config_.debug_mode && training_step_ % 1000 == 0) {
@@ -201,6 +248,60 @@ std::shared_ptr<ProYamsNet> ModelTrainer::clone_for_inference(
     return clone_model(*model_, device);
 }
 
+void ModelTrainer::update_ema(double decay) {
+#ifdef PRO_YAMS_CUDA_STREAMS
+    std::optional<c10::cuda::CUDAStreamGuard> stream_guard;
+    if (train_stream_.has_value()) stream_guard.emplace(*train_stream_);
+#endif
+    torch::NoGradGuard no_grad;
+    auto params = model_->parameters();
+    if (ema_params_.empty()) {
+        for (const auto& p : params) ema_params_.push_back(p.detach().clone());
+        return;
+    }
+    for (size_t i = 0; i < params.size(); ++i)
+        ema_params_[i].mul_(decay).add_(params[i].detach(), 1.0 - decay);
+}
+
+// EMA reads/writes happen outside the training stream; a full device sync on
+// both sides keeps them ordered with queued train steps. Called rarely.
+static void sync_device(const torch::Device& device) {
+    if (device.is_cuda()) torch::cuda::synchronize();
+}
+
+std::shared_ptr<ProYamsNet> ModelTrainer::clone_ema_for_inference(torch::Device device) {
+    wait_until_step_complete();
+    sync_device(device_);
+    auto clone = clone_model(*model_, device);
+    torch::NoGradGuard no_grad;
+    auto dst = clone->parameters();
+    for (size_t i = 0; i < dst.size(); ++i) dst[i].copy_(ema_params_[i].to(device));
+    sync_device(device);
+    return clone;
+}
+
+void ModelTrainer::save_ema_checkpoint(const std::string& path, int training_step,
+                                       double temperature, double epsilon) {
+    wait_until_step_complete();
+    sync_device(device_);
+    std::vector<torch::Tensor> live;
+    {
+        torch::NoGradGuard no_grad;
+        auto params = model_->parameters();
+        for (size_t i = 0; i < params.size(); ++i) {
+            live.push_back(params[i].detach().clone());
+            params[i].copy_(ema_params_[i]);
+        }
+    }
+    save_checkpoint(path, training_step, temperature, epsilon);
+    {
+        torch::NoGradGuard no_grad;
+        auto params = model_->parameters();
+        for (size_t i = 0; i < params.size(); ++i) params[i].copy_(live[i]);
+    }
+    sync_device(device_);
+}
+
 void ModelTrainer::save_checkpoint(const std::string& path,
                                     int training_step,
                                     double temperature,
@@ -234,6 +335,10 @@ void ModelTrainer::save_checkpoint(const std::string& path,
     // Absent in pre-Group-G checkpoints → readers default to 1.
     model_archive.write("tensor_version",
                          torch::tensor(static_cast<int64_t>(config_.tensor_version)));
+    model_archive.write("unclipped_regression_targets",
+                         torch::tensor(static_cast<int64_t>(config_.unclipped_regression_targets)));
+    model_archive.write("auxiliary_duel_weight", torch::tensor(config_.auxiliary_duel_weight, torch::kFloat64));
+    model_archive.write("margin_distribution_targets", torch::tensor(static_cast<int64_t>(config_.loss_function == "margin_ce")));
     {
         const auto& arch = config_.architecture;
         auto t = torch::from_blob(const_cast<char*>(arch.data()),
@@ -253,6 +358,11 @@ void ModelTrainer::save_checkpoint(const std::string& path,
 
     // --- Save optimizer state separately ---
     torch::save(*optimizer_, path + ".optimizer");
+    if (config_.auxiliary_duel_weight > 0) {
+        torch::serialize::OutputArchive auxiliary_archive;
+        auxiliary_duel_head_->save(auxiliary_archive);
+        auxiliary_archive.save_to(path + ".auxiliary");
+    }
 
     training_step_ = training_step;
 }
@@ -262,6 +372,18 @@ void ModelTrainer::save_checkpoint(const std::string& path,
 // load_weights.  Tries current-format first, falls back to legacy MLP format
 // (pre-hidden_blocks refactor: hidden_0, hidden_1, … → hidden_blocks.0, …).
 // ---------------------------------------------------------------------------
+static void check_experimental_architecture(torch::serialize::InputArchive& archive,
+                                               const std::string& runtime) {
+    std::string stored="mlp";
+    try {
+        torch::Tensor t; archive.read("architecture",t);
+        stored=std::string(reinterpret_cast<const char*>(t.data_ptr()),t.numel());
+    } catch (const c10::Error&) { /* Legacy MLP checkpoints have no tag. */ }
+    if (stored != runtime && (stored == "column_residual" || runtime == "column_residual" ||
+                             stored == "margin_distribution" || runtime == "margin_distribution"))
+        throw std::runtime_error("experimental architecture mismatch; explicit checkpoint migration is required");
+}
+
 static void load_model_weights_from_archive(torch::serialize::InputArchive& archive,
                                              ProYamsNet& model,
                                              const std::string& path,
@@ -318,6 +440,7 @@ void ModelTrainer::load_checkpoint(const std::string& path,
     // --- Load model weights + metadata ---
     torch::serialize::InputArchive model_archive;
     model_archive.load_from(path + ".model");
+    check_experimental_architecture(model_archive,config_.architecture);
 
     // Read metadata with fallback defaults (old checkpoints may lack some keys).
     auto read_int64 = [&](const std::string& key, int64_t def) -> int64_t {
@@ -336,6 +459,13 @@ void ModelTrainer::load_checkpoint(const std::string& path,
     int ckpt_hidden_width  = static_cast<int>(read_int64("hidden_width",  config_.hidden_width));
     int ckpt_game_variant  = static_cast<int>(read_int64("game_variant",  kGameVariant1v1));
     int ckpt_tensor_version = static_cast<int>(read_int64("tensor_version", 1));
+    const bool ckpt_unclipped = read_int64("unclipped_regression_targets", 0) != 0;
+    if ((read_int64("margin_distribution_targets",0) != 0) != (config_.loss_function == "margin_ce"))
+        throw std::runtime_error("checkpoint distributional target scheme differs from runtime");
+    if (read_dbl("auxiliary_duel_weight", 0.0) != config_.auxiliary_duel_weight)
+        throw std::runtime_error("checkpoint auxiliary training scheme differs; use weights-only initialization");
+    if (ckpt_unclipped != config_.unclipped_regression_targets)
+        throw std::runtime_error("checkpoint target scheme differs from runtime; use weights-only initialization for a new recipe");
 
     // Fail fast on game-variant mismatch — a 1v1 checkpoint silently loaded
     // into a 2v2 process (or vice versa) would crash on the first forward pass
@@ -367,6 +497,11 @@ void ModelTrainer::load_checkpoint(const std::string& path,
 
     load_model_weights_from_archive(model_archive, *model_, path, ckpt_hidden_layers);
     model_->to(device_);
+    if (config_.auxiliary_duel_weight > 0) {
+        torch::serialize::InputArchive auxiliary_archive;
+        auxiliary_archive.load_from(path + ".auxiliary", device_);
+        auxiliary_duel_head_->load(auxiliary_archive);
+    }
 
     // --- Load optimizer state (best-effort; skip if incompatible) ---
     try {
@@ -455,6 +590,7 @@ void ModelTrainer::load_weights(const std::string& path) {
     // device-portable; on the CUDA build the result is identical (one extra
     // host->device copy at load time).
     archive.load_from(path + ".model", torch::kCPU);
+    check_experimental_architecture(archive,config_.architecture);
 
     auto read_int64 = [&](const std::string& key, int64_t def) -> int64_t {
         try { torch::Tensor t; archive.read(key, t); return t.item<int64_t>(); }
@@ -542,6 +678,9 @@ ModelConfig ModelTrainer::config_from_checkpoint(const std::string& path) {
         cfg.output_activation = "sigmoid";
     }
 
+    if (cfg.architecture == "margin_distribution") cfg.loss_function = "margin_ce";
+    // Auxiliary heads belong to training, not this inferred playing graph.
+    // Full training resume uses the explicit recipe and checks saved metadata.
     return cfg;
 }
 
@@ -594,6 +733,7 @@ void save_managed_checkpoint(ModelTrainer& trainer, const std::string& dir,
         steps.erase(steps.begin());
         std::string old_stem = dir + "/checkpoint_step_" + std::to_string(old_step);
         fs::remove(old_stem + ".optimizer");
+        fs::remove(old_stem + ".auxiliary");
         fs::remove(old_stem + ".buffer");
     }
 }

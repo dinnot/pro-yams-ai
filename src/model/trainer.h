@@ -44,7 +44,8 @@ public:
     /// Memory safety: the .item() at the start of the next call fully
     /// synchronises the train stream, so the pinned staging buffer is safe
     /// to overwrite by the time we memcpy into it.
-    double train_step(const float* states, const double* targets, int batch_size);
+    double train_step(const float* states, const double* targets, int batch_size,
+                      const float* auxiliary_duel_targets = nullptr);
 
     /// Block until the most recent train_step's GPU work has fully completed
     /// and return the most-recently-computed loss (cached if no step is
@@ -71,8 +72,20 @@ public:
     /// Create a deep copy of the current model for inference use.
     std::shared_ptr<ProYamsNet> clone_for_inference(torch::Device device);
 
+    /// Exponential moving average of the parameters (opt-in; see
+    /// TrainingConfig::ema_decay). The first call snapshots the current
+    /// weights; later calls blend ema = decay*ema + (1-decay)*weights. Queued
+    /// on the training stream, so it is ordered after the preceding step.
+    void update_ema(double decay);
+    bool has_ema() const { return !ema_params_.empty(); }
+    /// Deep copy of the model carrying the EMA weights.
+    std::shared_ptr<ProYamsNet> clone_ema_for_inference(torch::Device device);
+    /// Save the EMA weights as an ordinary checkpoint (model + optimizer files).
+    void save_ema_checkpoint(const std::string& path, int training_step,
+                             double temperature, double epsilon);
+
     /// Save a checkpoint: model weights + optimizer state + metadata.
-    /// Writes two files: path + ".model" and path + ".optimizer".
+    /// Writes .model and .optimizer, plus .auxiliary when auxiliary training is enabled.
     void save_checkpoint(const std::string& path, int training_step,
                           double temperature, double epsilon);
 
@@ -111,7 +124,11 @@ public:
     void set_learning_rate(double lr);
 
 private:
+    // Kept outside ProYamsNet: never evaluated or copied for playing moves.
+    torch::nn::Linear auxiliary_duel_head_{nullptr};
+    torch::Tensor pinned_auxiliary_buffer_;
     std::shared_ptr<ProYamsNet>        model_;
+    std::vector<torch::Tensor>          ema_params_;
     std::unique_ptr<torch::optim::Adam> optimizer_;
     torch::Device                       device_;
     ModelConfig                         config_;

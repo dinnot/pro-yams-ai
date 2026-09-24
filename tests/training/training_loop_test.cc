@@ -263,3 +263,23 @@ TEST(TrainingLoopTest, BufferFillsUp) {
     std::filesystem::remove_all(ckpt_dir);
     std::filesystem::remove(log_path);
 }
+
+TEST(TrainingLoopTest, MissingFixedOpponentFailsBeforeCollectingSelfPlay) {
+    ensure_tables();
+    const auto dir=(std::filesystem::temp_directory_path()/("fixed_opponent_missing_"+
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))).string();
+    auto cfg=make_small_config(dir,dir+".csv");
+    cfg.past_opponent_probability=1;
+    cfg.fixed_opponent_checkpoint=dir+"/missing";
+    TrainingLoop loop(cfg,*g_tables,torch::kCPU,torch::kCPU);
+    EXPECT_THROW(loop.run(1),std::exception);
+    EXPECT_EQ(loop.metrics().games_played,0);
+    std::filesystem::remove_all(dir);std::filesystem::remove(dir+".csv");
+}
+
+TEST(TrainingLoopTest, FixedOpponentCannotBeSilentlyDisabledByProbability) {
+    ensure_tables();
+    auto cfg=make_small_config("/tmp/fixed_opponent_disabled_unused","/tmp/fixed_opponent_disabled_unused.csv");
+    cfg.past_opponent_probability=0;cfg.fixed_opponent_checkpoint="/tmp/fixed_opponent_disabled_unused/parent";
+    EXPECT_THROW(TrainingLoop loop(cfg,*g_tables,torch::kCPU,torch::kCPU),std::invalid_argument);
+}

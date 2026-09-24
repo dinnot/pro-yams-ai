@@ -114,6 +114,7 @@ private:
 
     std::vector<float>  train_states_;
     std::vector<double> train_targets_;
+    std::vector<float> train_auxiliary_targets_;
 };
 
 // Backward-compat aliases.

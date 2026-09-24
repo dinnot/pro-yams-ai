@@ -1,6 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <optional>
+#include <cstdint>
 #include "engine/game_traits.h"
 #include "self_play/batch_manager.h"
 #include "self_play/debug_stats.h"
@@ -11,6 +13,8 @@
 // SelfPlayConfig — tuning parameters for the async self-play pipeline.
 // ---------------------------------------------------------------------------
 struct SelfPlayConfig {
+    // Propagated from TrainingConfig for initial game generation.
+    std::optional<uint64_t> seed;
     int max_inference_batch = 1024;  // Max tensors per GPU batch
     int min_games_per_batch = 2;      // Min games before sending (or timeout)
     int batch_timeout_ms    = 5;      // Max wait time for batch assembly (ms)

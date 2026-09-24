@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <limits>
 #include "engine/game_traits.h"
 #include "engine/tensor.h"
 #include "self_play/game_instance.h"
@@ -10,7 +12,9 @@
 enum class TDMode {
     kTD0,       // Bootstrap from next step's V(s')
     kTDLambda,  // Exponential blending of n-step returns
-    kMC         // Monte Carlo: use actual game outcome
+    kMC,        // Monte Carlo: use actual game outcome
+    kMCControl, // Full outcome minus future greedy-policy chance controls
+    kMarginMC   // Actual terminal signed duel margin, for distributional CE
 };
 
 // ---------------------------------------------------------------------------
@@ -21,6 +25,9 @@ template <typename Traits>
 struct TrainingSampleT {
     float  state[Traits::kTensorSize];  // Afterstate tensor (from placing player's view)
     double target;                       // Target win probability / margin
+#ifdef PRO_YAMS_AUX_DUEL_EXPERIMENT
+    std::array<float,6> auxiliary_duel{};  // Actual terminal column targets
+#endif
 };
 
 using TrainingSample    = TrainingSampleT<Yams1v1>;
@@ -31,7 +38,8 @@ using TrainingSample2v2 = TrainingSampleT<Yams2v2>;
 //
 // Each trajectory step becomes one sample. The target is computed according
 // to td_mode, with TEAM-AWARE perspective flipping: targets are always
-// P(player-who-placed's TEAM wins). For Yams1v1 every player is their own
+// P(player-who-placed's TEAM wins), except kMarginMC which retains the actual
+// signed terminal duel margin for distributional classification. For Yams1v1 every player is their own
 // (singleton) team — collapses to the pre-2v2 behaviour bit-for-bit.
 //
 // `exclude_player` (-1 = none) skips trajectory steps for that player AND its
@@ -45,4 +53,4 @@ int extract_training_samples(const GameInstanceT<Traits>& game,
                               bool use_margin, double margin_scale,
                               bool use_pbrs,
                               TrainingSampleT<Traits>* samples, int max_samples,
-                              int exclude_player = -1);
+                              int exclude_player = -1, bool include_auxiliary = false);

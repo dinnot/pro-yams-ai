@@ -1,4 +1,6 @@
 #include "self_play/orchestrator.h"
+#include "self_play/random_seed.h"
+#include "self_play/counterfactual_start.h"
 
 #include "self_play/coordinator.h"
 #include "self_play/worker.h"
@@ -41,11 +43,14 @@ void SelfPlayOrchestratorT<Traits>::start() {
     for (int i = 0; i < config_.num_games; ++i) {
         auto game = std::make_unique<Instance>();
         game->game_id          = i;
-        game->rng              = RNG(base_seed + static_cast<uint64_t>(i) * 6364136223846793005ULL);
+        game->rng = RNG(config_.seed
+            ? training_random::derive(*config_.seed,training_random::Stream::Game,static_cast<uint64_t>(i))
+            : base_seed + static_cast<uint64_t>(i) * 6364136223846793005ULL);
         game->trajectory_length = 0;
         game->result           = 0.0;
         init_game<Traits>(game->state, game->ctx, game->rng);
         game->heuristic_version = random_heuristic_version(game->rng);
+        counterfactual_start::initialize(*game, solver_config_);
         game->phase = GamePhase::kNeedRequests;
 
         if (i == 0 && solver_config_.debug_mode) {
@@ -168,6 +173,7 @@ void SelfPlayOrchestratorT<Traits>::recycle_game(Instance* game, uint64_t new_se
     game->past_opponent_player = game->use_past_opponent ? past_opponent_player : -1;
     init_game<Traits>(game->state, game->ctx, game->rng);
     game->heuristic_version = random_heuristic_version(game->rng);
+    counterfactual_start::initialize(*game, solver_config_);
     game->phase = GamePhase::kNeedRequests;
 
     if (game->is_debug_game) {

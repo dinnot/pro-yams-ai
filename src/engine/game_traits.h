@@ -45,7 +45,18 @@ struct Yams1v1 {
     // appended after Group F.
     static constexpr int kGroupGSize   = 2 * kNumPlayers * 6;          // 24
     static constexpr int kTensorSizeV2 = kTensorSizeV1 + kGroupGSize;  // 1010
-    static constexpr int kTensorSize   = kTensorSizeV2;                // latest
+    static constexpr int kTensorSizeV3 = kTensorSizeV2 + 198;
+    static constexpr int kTensorSizeV4 = kTensorSizeV3 + 132;
+    static constexpr int kTensorSizeV5 = kTensorSizeV4 + 16;
+#ifdef PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT
+    static constexpr int kTensorSize = kTensorSizeV5;
+#elif defined(PRO_YAMS_DP_DUEL_EXPERIMENT)
+    static constexpr int kTensorSize   = kTensorSizeV4;
+#elif defined(PRO_YAMS_DP_RISK_EXPERIMENT)
+    static constexpr int kTensorSize   = kTensorSizeV3;
+#else
+    static constexpr int kTensorSize   = kTensorSizeV2;
+#endif
     static constexpr int kNumPairings = 1;
 
     // Canonical pairings — index into canonical[ci] = (active + ci) % kNumPlayers.
@@ -119,12 +130,35 @@ static_assert(!Yams2v2::are_teammates(0, 1) && !Yams2v2::are_teammates(0, 3) &&
 // ---------------------------------------------------------------------------
 constexpr int kTensorVersionV1     = 1;   // original 986/2126 layout
 constexpr int kTensorVersionV2     = 2;   // + Group G (SS/LS interlock features)
+constexpr int kTensorVersionV3     = 3;   // experimental 1v1 DP risk features
+constexpr int kTensorVersionV4     = 4;   // experimental 1v1 integrated duel moments
+constexpr int kTensorVersionV5 = 5;  // exact one-turn high-score flexibility
+#ifdef PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT
+constexpr int kTensorVersionLatest = kTensorVersionV5;
+#elif defined(PRO_YAMS_DP_DUEL_EXPERIMENT)
+constexpr int kTensorVersionLatest = kTensorVersionV4;
+#elif defined(PRO_YAMS_DP_RISK_EXPERIMENT)
+constexpr int kTensorVersionLatest = kTensorVersionV3;
+#else
 constexpr int kTensorVersionLatest = kTensorVersionV2;
+#endif
+
+constexpr int latest_tensor_version_for_game(int game_variant) {
+    return game_variant == 2 ? kTensorVersionV2 : kTensorVersionLatest;
+}
 
 /// Number of leading columns occupied by `version`'s layout for this variant.
 /// Versions at/above the latest map to the full current size.
 template <typename Traits>
 constexpr int tensor_size_for_version(int version) {
+    if constexpr (Traits::kNumPlayers == 2) {
+        if (version == kTensorVersionV4)
+            return Traits::kTensorSize < Traits::kTensorSizeV4
+                ? Traits::kTensorSize : Traits::kTensorSizeV4;
+        if (version == kTensorVersionV3)
+            return Traits::kTensorSize < Traits::kTensorSizeV3
+                ? Traits::kTensorSize : Traits::kTensorSizeV3;
+    }
     return (version <= kTensorVersionV1) ? Traits::kTensorSizeV1
-                                         : Traits::kTensorSize;
+         : (version == kTensorVersionV2) ? Traits::kTensorSizeV2 : Traits::kTensorSize;
 }

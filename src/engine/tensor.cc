@@ -1,15 +1,22 @@
+#ifdef PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT
+#include "engine/turn_flexibility.h"
+#endif
 #include "engine/tensor.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 
 #include "engine/duel.h"  // upper_section_bonus, crush_multiplier
 #include "engine/game_traits.h"
 #include "engine/placement.h"
 #include "solver/dp_eval.h"
 #include "solver/dp_tables.h"
+#ifdef PRO_YAMS_DP_DUEL_EXPERIMENT
+#include "engine/dp_duel_moments.h"
+#endif
 
 // ---------------------------------------------------------------------------
 // Existing helpers
@@ -186,6 +193,10 @@ struct PCData {
     float p_one[13]; // kNumRows
     float grp_E[18];
     float grp_F[15];
+#ifdef PRO_YAMS_DP_RISK_EXPERIMENT
+    float risk_mu[3]{};
+    float risk_var[3]{};
+#endif
 };
 
 template <typename Traits>
@@ -196,6 +207,12 @@ static void compute_pc_data(const BoardStateT<Traits>& board,
                             PCData& d) {
     const DPTables& dp = tables.dp_tables;
     const bool dp_ready = !dp.dp_t1.empty() || dp.distilled != nullptr;
+#ifdef PRO_YAMS_DP_RISK_EXPERIMENT
+    if constexpr (std::is_same_v<Traits, Yams1v1>) {
+        if (dp_ready && (dp.distilled || dp.dp_t5.empty()))
+            throw std::runtime_error("V3 risk inputs require dense DP second moments");
+    }
+#endif
     static const int kUpperTargets[5] = {60, 70, 80, 90, 100};
 
     d.upper_sum = ctx.upper_sum[p][col];
@@ -276,6 +293,10 @@ static void compute_pc_data(const BoardStateT<Traits>& board,
         int T = Ts[ti];
         
         if (ti > 0 && T == Ts[ti - 1]) {
+#ifdef PRO_YAMS_DP_RISK_EXPERIMENT
+            d.risk_mu[ti] = d.risk_mu[ti-1];
+            d.risk_var[ti] = d.risk_var[ti-1];
+#endif
             for(int i=0; i<6; ++i) d.grp_E[e_idx + i] = d.grp_E[e_idx - 6 + i];
             e_idx += 6;
             for(int i=0; i<5; ++i) d.grp_F[f_idx + i] = d.grp_F[f_idx - 5 + i];
@@ -299,6 +320,18 @@ static void compute_pc_data(const BoardStateT<Traits>& board,
             float ev_mid = get_middle_ev (dp, v, Sc_M, TM);
             float p_low = get_lower_prob (dp, v, Sc_L, TL);
             float ev_low = get_lower_ev  (dp, v, Sc_L, TL);
+#ifdef PRO_YAMS_DP_RISK_EXPERIMENT
+            if constexpr (std::is_same_v<Traits, Yams1v1>) {
+                const float eu_sq = get_upper_ev_sq(dp, v, Sc_U, TU, cur_upper);
+                const float em_sq = get_middle_ev_sq(dp, v, Sc_M, TM);
+                const float el_sq = get_lower_ev_sq(dp, v, Sc_L, TL);
+                const float vu = eu > -1e10f ? std::max(0.0f, eu_sq-eu*eu) : 0;
+                const float vm = ev_mid > -1e10f ? std::max(0.0f, em_sq-ev_mid*ev_mid) : 0;
+                const float vl = ev_low > -1e10f ? std::max(0.0f, el_sq-ev_low*ev_low) : 0;
+                d.risk_mu[ti] = eu+ev_mid+ev_low;
+                d.risk_var[ti] = vu+vm+vl;
+            }
+#endif
             float p_up_60 = get_upper_prob(dp, v, Sc_U, TU, R_clean);
 
             d.grp_F[f_idx++] = std::min(1.0f, std::max(0.0f, p_mid));
@@ -325,6 +358,9 @@ static void compute_pc_data(const BoardStateT<Traits>& board,
         if (cv > 0) filled_score += cv;
     }
     d.e_raw = eu_min + em_min + el_min + static_cast<float>(filled_score);
+#ifdef PRO_YAMS_DP_RISK_EXPERIMENT
+    for (int ti = 0; ti < 3; ++ti) d.risk_mu[ti] += static_cast<float>(filled_score);
+#endif
 }
 
 // Compute the canonical seat order relative to the active player.
@@ -339,10 +375,42 @@ static inline void make_canonical_order(int active, int (&canonical)[Traits::kNu
     }
 }
 
+#ifdef PRO_YAMS_DP_DUEL_EXPERIMENT
+struct DuelPCData {
+    std::array<float, 21> features{};
+    double mean[3]{};
+    double variance[3]{};
+};
+
+static DuelPCData compute_duel_pc(const PCData& a, const PCData& b, int coefficient) {
+    DuelPCData result;
+    int index = 0;
+    for (int t = 0; t < 3; ++t) {
+        const auto moments = dp_duel_moments::estimate(
+            {a.risk_mu[t], a.risk_var[t]}, {b.risk_mu[t], b.risk_var[t]},
+            a.grp_F[t*5+4], b.grp_F[t*5+4]);
+        result.mean[t] = coefficient*moments.mean;
+        result.variance[t] = coefficient*coefficient*moments.variance;
+        result.features[index++] = a.risk_mu[t]/1000;
+        result.features[index++] = b.risk_mu[t]/1000;
+        result.features[index++] = std::tanh(result.mean[t]/15000);
+        result.features[index++] = std::tanh(std::sqrt(result.variance[t])/15000);
+        result.features[index++] = moments.crush_probability[0];
+        result.features[index++] = moments.crush_probability[1];
+        result.features[index++] = moments.directional_crush/4;
+    }
+    return result;
+}
+#endif
+
 template <typename Traits>
 static void write_tensor_from_pc(const BoardStateT<Traits>& board, int player,
                                  const GameContextT<Traits>& ctx,
-                                 const PCData pc[Traits::kNumPlayers][6], float* out) {
+                                 const PCData pc[Traits::kNumPlayers][6], float* out
+#ifdef PRO_YAMS_DP_DUEL_EXPERIMENT
+                                 , const DuelPCData* duel_cache = nullptr
+#endif
+                                 ) {
     int canonical[Traits::kNumPlayers];
     make_canonical_order<Traits>(player, canonical);
     int idx = 0;
@@ -539,7 +607,7 @@ static void write_tensor_from_pc(const BoardStateT<Traits>& board, int player,
     // Both restrict to true opponents via are_teammates (so 1v1 collapses to the
     // single opponent) and read only board cells + team structure, preserving
     // the canonical-view rotational invariance.
-    static_assert(Traits::kTensorSize ==
+    static_assert(Traits::kTensorSizeV2 ==
                   Traits::kTensorSizeV1 + Traits::kGroupGSize,
                   "Group G size must account for the full V2 tensor tail");
     static_assert(Traits::kGroupGSize == 2 * Traits::kNumPlayers * kNumColumns,
@@ -586,6 +654,49 @@ static void write_tensor_from_pc(const BoardStateT<Traits>& board, int player,
         }
     }
 
+#ifdef PRO_YAMS_DP_RISK_EXPERIMENT
+    if constexpr (std::is_same_v<Traits, Yams1v1>) {
+        // The same descriptors as the independent prototype, reusing the
+        // cached column queries so each afterstate updates only its column.
+        for (int c = 0; c < 6; ++c) for (int t = 0; t < 3; ++t) {
+            double mu[2] = {pc[0][c].risk_mu[t], pc[1][c].risk_mu[t]};
+            double var[2] = {pc[0][c].risk_var[t], pc[1][c].risk_var[t]};
+            out[idx++] = std::sqrt(var[0])/1000.0;
+            out[idx++] = std::sqrt(var[1])/1000.0;
+            auto gap = [&](int side, int k) {
+                const double scale = std::sqrt(std::max(1.0, var[side]+k*k*var[1-side]));
+                return static_cast<float>(std::clamp((mu[side]-k*mu[1-side])/scale, -8.0, 8.0)/8.0);
+            };
+            out[idx++] = gap(0, 1);
+            for (int side = 0; side < 2; ++side)
+                for (int k = 2; k <= 5; ++k) out[idx++] = gap(side, k);
+        }
+    }
+#endif
+#ifdef PRO_YAMS_DP_DUEL_EXPERIMENT
+    if constexpr (std::is_same_v<Traits, Yams1v1>) {
+        // V4 is appended: V1/V2/V3 checkpoint inputs keep their semantics.
+        // Global variances additionally assume independent column outcomes.
+        double total_mean[3]{}, total_variance[3]{};
+        for (int c = 0; c < 6; ++c) {
+            const auto duel = duel_cache ? duel_cache[c]
+                : compute_duel_pc(pc[0][c], pc[1][c], board.coefficients[c]);
+            for (float value : duel.features) out[idx++] = value;
+            for (int t = 0; t < 3; ++t) {
+                total_mean[t] += duel.mean[t];
+                total_variance[t] += duel.variance[t];
+            }
+        }
+        for (int t = 0; t < 3; ++t) {
+            out[idx++] = std::tanh(total_mean[t]/60000);
+            out[idx++] = std::tanh(std::sqrt(total_variance[t])/60000);
+        }
+    }
+#endif
+#ifdef PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT
+    if constexpr (std::is_same_v<Traits,Yams1v1>) assert(idx==Traits::kTensorSizeV4);
+    else
+#endif
     assert(idx == Traits::kTensorSize);
 }
 
@@ -610,6 +721,12 @@ void generate_tensor(const BoardStateT<Traits>& board,
     }
 
     write_tensor_from_pc<Traits>(board, player, ctx, pc, out);
+#ifdef PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT
+    if constexpr(std::is_same_v<Traits,Yams1v1>) {
+        const auto extra=turn_flexibility::features(board,ctx,player,tables);
+        std::copy(extra.begin(),extra.end(),out+Traits::kTensorSizeV4);
+    }
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -644,11 +761,22 @@ void generate_tensor_batch(const BoardStateT<Traits>& board,
     }
 
     PCData saved_col[Traits::kNumPlayers];
+#ifdef PRO_YAMS_DP_DUEL_EXPERIMENT
+    DuelPCData duel_cache[6];
+    if constexpr (std::is_same_v<Traits, Yams1v1>)
+        for (int c = 0; c < 6; ++c)
+            duel_cache[c] = compute_duel_pc(base_pc[0][c], base_pc[1][c], board.coefficients[c]);
+#endif
 
     for (int i = 0; i < request_count; ++i) {
         BoardStateT<Traits> board_clone = board;
         GameContextT<Traits> ctx_clone;
+#ifdef PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT
+        // V5 reads legal caches and remaining-turn state after placement.
+        ctx_clone=ctx;
+#else
         copy_tensor_context_fields<Traits>(ctx, ctx_clone);
+#endif
 
         const AfterstateRequest& req = requests[i];
         const int col = req.placement.column;
@@ -658,7 +786,11 @@ void generate_tensor_batch(const BoardStateT<Traits>& board,
         // The clone is consumed solely by compute_pc_data, which never reads
         // the legal_all / legal_no_turbo caches.
         apply_placement<Traits>(player, col, row, score, board_clone, ctx_clone,
+#ifdef PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT
+                                /*update_legal_cache=*/true);
+#else
                                 /*update_legal_cache=*/false);
+#endif
 
         // Mutate base_pc in place for the affected column, write the tensor,
         // then restore. The placement updates ctx.golden_max[col][row], which
@@ -673,8 +805,26 @@ void generate_tensor_batch(const BoardStateT<Traits>& board,
                                     filled[ci], tables, base_pc[ci][col]);
         }
 
+#ifdef PRO_YAMS_DP_DUEL_EXPERIMENT
+        const auto saved_duel = duel_cache[col];
+        if constexpr (std::is_same_v<Traits, Yams1v1>)
+            duel_cache[col] = compute_duel_pc(base_pc[0][col], base_pc[1][col], board.coefficients[col]);
+#endif
         write_tensor_from_pc<Traits>(board_clone, player, ctx_clone, base_pc,
-                                     out + static_cast<ptrdiff_t>(i) * Traits::kTensorSize);
+                                     out + static_cast<ptrdiff_t>(i) * Traits::kTensorSize
+#ifdef PRO_YAMS_DP_DUEL_EXPERIMENT
+                                     , duel_cache
+#endif
+                                     );
+#ifdef PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT
+        if constexpr(std::is_same_v<Traits,Yams1v1>) {
+            const auto extra=turn_flexibility::features(board_clone,ctx_clone,player,tables);
+            std::copy(extra.begin(),extra.end(),out+static_cast<ptrdiff_t>(i)*Traits::kTensorSize+Traits::kTensorSizeV4);
+        }
+#endif
+#ifdef PRO_YAMS_DP_DUEL_EXPERIMENT
+        duel_cache[col] = saved_duel;
+#endif
 
         for (int ci = 0; ci < Traits::kNumPlayers; ++ci) {
             base_pc[ci][col] = saved_col[ci];

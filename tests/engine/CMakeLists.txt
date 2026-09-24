@@ -3,6 +3,7 @@ add_executable(engine_tests
     scoring_test.cc
     legal_moves_test.cc
     placement_test.cc
+    dp_duel_moments_test.cc
     duel_test.cc
     solver_tables_test.cc
     init_test.cc
@@ -28,6 +29,7 @@ set_tests_properties(engine_tests PROPERTIES
 
 # Task 06: probability table and tensor tests (require solver for PrecomputedTables)
 add_executable(tensor_tests
+    turn_flexibility_test.cc
     probability_table_test.cc
     tensor_test.cc
     tensor_batch_test.cc
@@ -40,3 +42,6 @@ add_test(NAME tensor_tests COMMAND tensor_tests)
 set_tests_properties(tensor_tests PROPERTIES
     ENVIRONMENT "OMP_WAIT_POLICY=passive;OMP_NUM_THREADS=1"
 )
+
+add_executable(source_action_tape_tests source_action_tape_test.cc)
+target_link_libraries(source_action_tape_tests PRIVATE engine gtest_main)

@@ -1,0 +1,42 @@
+num_steps: 2
+training:
+  game_variant: 1v1
+  replay_capacity: 16384
+  min_buffer_size: 128
+  train_batch_size: 128
+  train_steps_per_collect: 0.041
+  model_swap_interval: 1
+  checkpoint_interval: 1
+  max_checkpoints: 10
+  td_mode: tdlambda
+  td_lambda: 0.95
+  initial_temperature: 0.001
+  min_temperature: 0.001
+  temperature_decay: 1.0
+  initial_epsilon: 0
+  initial_heuristic_weight: 0
+  heuristic_decay_steps: 0
+  eval_interval: 0
+  logs_on_start: false
+  lr_backoff_enabled: false
+  use_duel_margin_maximization: false
+  use_pbrs: false
+  past_opponent_probability: 1.0
+  checkpoint_dir: checkpoints/exploration_1v1/turn_flexibility_smoke
+  log_dir: logs/exploration_1v1/turn_flexibility_smoke
+  log_path: logs/exploration_1v1/turn_flexibility_smoke/training_log.csv
+  self_play:
+    max_inference_batch: 4096
+    min_games_per_batch: 2
+    batch_timeout_ms: 5
+    num_workers: 2
+    num_games: 16
+    num_coordinators: 1
+  model:
+    tensor_version: 5
+    hidden_layers: 3
+    hidden_width: 384
+    learning_rate: 1.0e-05
+    output_activation: sigmoid
+    loss_function: bce
+    architecture: mlp

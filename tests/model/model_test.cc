@@ -15,34 +15,28 @@ TEST(ModelTest, DefaultConfig_Construction) {
 }
 
 TEST(ModelTest, ParameterCount_DefaultConfig) {
-    // Default: input_size=1010 (latest 1v1), 3 hidden layers of width 256, mlp
-    // Projection: 1010*256 + 256                             = 258,816
-    // Hidden 1: 256*256+256                                  =  65,792
-    // Hidden 2: 256*256+256                                  =  65,792
-    // Output:  256*1 + 1                                     =     257
-    // Total:                                                 = 390,657
+    // Latest 1v1 input layout (V2 normally, V3 in the DP experiment),
+    // three 256-wide hidden layers, then one scalar output.
     ModelConfig cfg;
     ProYamsNet net(cfg);
     int64_t param_count = 0;
     for (const auto& p : net.parameters()) {
         param_count += p.numel();
     }
-    EXPECT_EQ(param_count, 390657LL);
+    EXPECT_EQ(param_count, (static_cast<int64_t>(kTensorSize) + 1) * 256
+                           + 2 * (256 * 256 + 256) + 257);
 }
 
 TEST(ModelTest, CustomConfig_ParameterCount) {
-    // 2 hidden layers of width 128, architecture=mlp, input_size=1010 (latest 1v1)
+    // Two 128-wide hidden layers with the latest 1v1 input layout.
     ModelConfig cfg;
     cfg.hidden_layers = 2;
     cfg.hidden_width  = 128;
-    // Projection: 1010*128 + 128                            = 129,408
-    // Hidden 1: 128*128+128                                 =  16,512
-    // Output:  128*1 + 1                                    =     129
-    // Total:                                                = 146,049
     ProYamsNet net(cfg);
     int64_t param_count = 0;
     for (const auto& p : net.parameters()) param_count += p.numel();
-    EXPECT_EQ(param_count, 146049LL);
+    EXPECT_EQ(param_count, (static_cast<int64_t>(kTensorSize) + 1) * 128
+                           + (128 * 128 + 128) + 129);
 }
 
 // ---------------------------------------------------------------------------

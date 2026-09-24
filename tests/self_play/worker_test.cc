@@ -7,6 +7,7 @@
 #include "engine/scoring.h"
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <thread>
 
@@ -34,6 +35,41 @@ static std::unique_ptr<GameInstance> make_game(int id = 0) {
     init_game(g->state, g->ctx, g->rng);
     g->phase = GamePhase::kNeedRequests;
     return g;
+}
+
+TEST(WorkerTest, ChanceControlUsesUnconditionalExpectationOnLuckyFirstRoll) {
+    ensure_tables();
+    auto game = make_game(83);
+    for (auto& die : game->state.dice) die = 6;
+    game->state.rolls_left = 2;
+    ASSERT_TRUE(yams_bonus_active(game->state));
+    solver_get_requests(game->state, game->ctx, *g_tables, game->solver_buffers);
+    for (int i = 0; i < game->solver_buffers.request_count; ++i)
+        game->solver_buffers.evs[i] = 0.1 + 0.8 * game->solver_buffers.requests[i].score / 100.0;
+    auto reference = std::make_unique<SolverBuffers>(game->solver_buffers);
+    const double full_expectation = solver_compute_pre_roll_ev<Yams1v1>(
+        game->state.board, game->ctx, *g_tables, *reference);
+    auto rng = game->rng;
+    const auto conditional = solver_resolve<Yams1v1>(
+        game->state, game->ctx, *g_tables, *reference, greedy_config(), rng);
+    ASSERT_TRUE(conditional.should_place);
+    ASSERT_GT(std::abs(conditional.pre_roll_ev - full_expectation), 1e-5);
+    GameQueue available, completed;
+    BatchManager bm(1, 4096, false, 5);
+    std::atomic<bool> shutdown{false};
+    auto config = greedy_config();
+    config.record_chance_control = true;
+    game->solver_buffers.dp_computed = false;
+    game->phase = GamePhase::kNeedResolve;
+    available.push(game.get());
+    available.push(nullptr);
+    worker_thread<Yams1v1>(available, bm, nullptr, completed, *g_tables, config, shutdown);
+    ASSERT_EQ(game->trajectory_length, 1);
+    const auto& step = game->trajectory[0];
+    EXPECT_TRUE(step.chance_control_valid);
+    EXPECT_FALSE(step.is_exploratory);
+    EXPECT_NEAR(step.value, full_expectation, 1e-14);
+    EXPECT_NEAR(step.chance_realized_value, conditional.expected_value, 1e-14);
 }
 
 // ---------------------------------------------------------------------------

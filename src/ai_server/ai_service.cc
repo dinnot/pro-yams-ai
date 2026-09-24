@@ -49,6 +49,10 @@ grpc::Status YamsAIServiceImpl<Traits>::GetAction(grpc::ServerContext* /*context
     }
 
     encode_action_response(result, response);
+    if (request->include_placement_values()) {
+        encode_placement_values<Traits>(state, ctx, tables_, buffers, response);
+        response->set_action_win_prob(result.expected_value);
+    }
     return grpc::Status::OK;
 }
 

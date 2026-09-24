@@ -1,5 +1,7 @@
 # Model tests — Task 07: neural network tests
 add_executable(model_tests
+    margin_distribution_test.cc
+    column_residual_test.cc
     widen_input_test.cc
     model_test.cc
     inference_test.cc

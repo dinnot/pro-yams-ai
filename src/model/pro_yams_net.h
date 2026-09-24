@@ -3,6 +3,8 @@
 #include <torch/torch.h>
 #include <vector>
 #include "model/model_config.h"
+#include "model/column_residual.h"
+#include "model/margin_distribution.h"
 
 // ---------------------------------------------------------------------------
 // ResBlockImpl — residual block: two linear layers with LayerNorm and a skip.
@@ -42,6 +44,11 @@ public:
     /// Output values are unbounded (raw logits); apply sigmoid/tanh
     /// externally if you need probabilities.
     torch::Tensor forward_logits(torch::Tensor x);
+    /// Shared representation and win head, exposed for training-only tasks.
+    torch::Tensor forward_features(torch::Tensor x);
+    torch::Tensor logits_from_features(torch::Tensor features);
+    torch::Tensor forward_margin_logits(torch::Tensor x);
+    torch::Tensor margin_distribution_loss(torch::Tensor logits, torch::Tensor raw_margin);
 
     /// Access the configuration used to build this model.
     const ModelConfig& config() const { return config_; }
@@ -50,6 +57,8 @@ private:
     ModelConfig config_;
     torch::nn::Sequential hidden_blocks_{nullptr};
     torch::nn::Linear output_layer_{nullptr};
+    ColumnResidual column_residual_{nullptr};
+    MarginDistribution margin_distribution_{nullptr};
 };
 
 // ---------------------------------------------------------------------------

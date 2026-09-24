@@ -170,3 +170,33 @@ TEST(ReplayBufferTest, Load_MissingFile_ReturnsFalse) {
     ReplayBuffer buf(100);
     EXPECT_FALSE(buf.load("/tmp/nonexistent_replay_buffer_xyz.bin"));
 }
+
+#ifdef PRO_YAMS_AUX_DUEL_EXPERIMENT
+#include <chrono>
+TEST(ReplayBufferTest, AuxiliaryPayloadStaysAlignedAndRejectsLegacyFormat) {
+    ReplayBuffer buffer(4);
+    for(int i=0;i<4;++i) {
+        auto sample=make_sample(i,i/4.0);
+        for(int c=0;c<6;++c)sample.auxiliary_duel[c]=(i*6+c)/24.0f;
+        buffer.add(sample);
+    }
+    const auto path=(std::filesystem::temp_directory_path()/("aux_replay_"+
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))).string();
+    buffer.save(path);
+    ReplayBuffer restored(4);ASSERT_TRUE(restored.load(path));
+    std::vector<float> states(4*kTensorSize),auxiliary(4*6);
+    double targets[4];RNG rng(123);
+    ASSERT_EQ(restored.sample_batch_arrays(states.data(),targets,4,rng,auxiliary.data()),4);
+    for(int i=0;i<4;++i) {
+        const int id=states[i*kTensorSize];
+        EXPECT_DOUBLE_EQ(targets[i],id/4.0);
+        for(int c=0;c<6;++c)EXPECT_FLOAT_EQ(auxiliary[i*6+c],(id*6+c)/24.0f);
+    }
+    {
+        std::fstream f(path,std::ios::in|std::ios::out|std::ios::binary);
+        uint32_t legacy=1;f.seekp(4);f.write(reinterpret_cast<const char*>(&legacy),4);
+    }
+    EXPECT_THROW(restored.load(path),std::runtime_error);
+    std::filesystem::remove(path);
+}
+#endif

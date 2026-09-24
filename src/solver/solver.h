@@ -51,6 +51,10 @@ struct SolverConfig {
     double pbrs_clean_reward = 0.2;
     std::string debug_log_path = "";
     bool   compute_pre_roll_ev = false;  // Opt-in V2 computation
+    // Self-play collection only; does not change solver action selection.
+    bool   record_chance_control = false;
+    double counterfactual_start_probability = 0;
+    double counterfactual_max_value_gap = .01;
 };
 
 // ---------------------------------------------------------------------------

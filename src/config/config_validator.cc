@@ -1,6 +1,7 @@
 #include "config/config_validator.h"
 
 #include <filesystem>
+#include <cmath>
 
 #include "distil/distil_config.h"
 #include "engine/game_traits.h"
@@ -18,19 +19,34 @@ static void validate_model_common(const ModelConfig& m, ValidationResult& r,
     if (m.hidden_layers <= 0) fail("hidden_layers must be positive");
     if (m.hidden_width <= 0)  fail("hidden_width must be positive");
     if (m.learning_rate <= 0.0) fail("learning_rate must be positive");
+    if (!std::isfinite(m.auxiliary_duel_weight) || m.auxiliary_duel_weight < 0)
+        fail("auxiliary_duel_weight must be finite and nonnegative");
+    if (m.auxiliary_duel_weight > 0 &&
+        (m.game_variant != kGameVariant1v1 || m.output_activation != "sigmoid" || m.loss_function != "bce"))
+        fail("auxiliary duel training requires 1v1 sigmoid/BCE");
     if (m.output_activation != "tanh" && m.output_activation != "sigmoid")
         fail("output_activation must be \"tanh\" or \"sigmoid\"");
-    if (m.loss_function != "mse" && m.loss_function != "bce")
-        fail("loss_function must be \"mse\" or \"bce\"");
-    if (m.architecture != "mlp" && m.architecture != "resnet")
-        fail("architecture must be \"mlp\" or \"resnet\"");
+    if (m.loss_function != "mse" && m.loss_function != "bce" && m.loss_function != "margin_ce")
+        fail("loss_function must be mse, bce or margin_ce");
+    if (m.architecture != "mlp" && m.architecture != "resnet" && m.architecture != "column_residual" && m.architecture != "margin_distribution")
+        fail("architecture must be mlp, resnet, column_residual or margin_distribution");
+    if ((m.loss_function == "margin_ce") != (m.architecture == "margin_distribution"))
+        fail("margin_ce and margin_distribution must be used together");
+    if (m.architecture == "margin_distribution" &&
+        (m.game_variant != kGameVariant1v1 || m.tensor_version != kTensorVersionV4 ||
+         m.input_size != Yams1v1::kTensorSizeV4 || m.output_activation != "sigmoid" || m.auxiliary_duel_weight != 0))
+        fail("margin_distribution requires 1v1 V4 sigmoid without an auxiliary head");
+    if (m.architecture == "column_residual" &&
+        (m.game_variant != kGameVariant1v1 || m.tensor_version != kTensorVersionV4 ||
+         m.input_size != Yams1v1::kTensorSizeV4 || m.auxiliary_duel_weight != 0))
+        fail("column_residual requires 1v1 V4 and no auxiliary head");
 
     if (m.game_variant != kGameVariant1v1 && m.game_variant != kGameVariant2v2) {
         fail("game_variant must be 1v1 or 2v2");
     } else if (m.tensor_version < kTensorVersionV1 ||
-               m.tensor_version > kTensorVersionLatest) {
+               m.tensor_version > latest_tensor_version_for_game(m.game_variant)) {
         fail("tensor_version must be in [" + std::to_string(kTensorVersionV1) +
-             ", " + std::to_string(kTensorVersionLatest) + "]");
+             ", " + std::to_string(latest_tensor_version_for_game(m.game_variant)) + "]");
     } else {
         // input_size is fully determined by (game_variant, tensor_version).
         const int expected = (m.game_variant == kGameVariant2v2)
@@ -66,6 +82,10 @@ static ValidationResult validate_training(const AppConfig& cfg) {
     const TrainingConfig& tc  = cfg.training;
     const SelfPlayConfig& sp  = tc.self_play;
     const ModelConfig&    m   = tc.model;
+#ifndef PRO_YAMS_AUX_DUEL_EXPERIMENT
+    if (m.auxiliary_duel_weight > 0)
+        r.fail("auxiliary duel self-play requires PRO_YAMS_AUX_DUEL_EXPERIMENT");
+#endif
 
     if (cfg.num_steps <= 0)
         r.fail("num_steps must be positive");
@@ -91,9 +111,10 @@ static ValidationResult validate_training(const AppConfig& cfg) {
         r.fail("training.max_checkpoints must be positive");
 
     // Temperature
-    if (tc.initial_temperature <= 0.0)
+    const bool corrected_mc = tc.td_mode == TDMode::kMCControl;
+    if (tc.initial_temperature <= 0.0 && !corrected_mc)
         r.fail("training.initial_temperature must be positive");
-    if (tc.min_temperature <= 0.0)
+    if (tc.min_temperature <= 0.0 && !corrected_mc)
         r.fail("training.min_temperature must be positive");
     if (tc.min_temperature > tc.initial_temperature)
         r.fail("training.min_temperature must not exceed initial_temperature");
@@ -107,9 +128,48 @@ static ValidationResult validate_training(const AppConfig& cfg) {
         tc.temperature_decay_start_value < tc.min_temperature)
         r.fail("training.temperature_decay_start_value must not be below min_temperature");
 
+    if (corrected_mc) {
+        if (tc.initial_temperature != 0.0 || tc.min_temperature != 0.0 ||
+            tc.temperature_decay_start_value != 0.0 || tc.initial_epsilon != 0.0)
+            r.fail("mc_control requires all exploration temperatures/epsilon to be zero");
+        if (tc.initial_heuristic_weight != 0.0 || tc.use_duel_margin_maximization || tc.use_pbrs)
+            r.fail("mc_control requires no heuristic mixture, margin targets, or PBRS");
+        if (m.game_variant != kGameVariant1v1 || m.loss_function != "mse" ||
+            m.output_activation != "sigmoid")
+            r.fail("mc_control requires a 1v1 sigmoid model with MSE loss");
+    }
+
     // Duel margin maximization
+    if ((tc.td_mode == TDMode::kMarginMC) != (m.loss_function == "margin_ce"))
+        r.fail("margin_mc and margin_ce must be used together");
+    if (tc.td_mode == TDMode::kMarginMC &&
+        (tc.use_duel_margin_maximization || tc.use_pbrs || tc.initial_heuristic_weight != 0))
+        r.fail("margin_mc requires unshaped terminal margins without a heuristic mixture");
     if (tc.duel_margin_maximization_scale <= 0.0)
         r.fail("training.duel_margin_maximization_scale must be positive");
+
+    if (!(tc.ema_decay >= 0.0 && tc.ema_decay < 1.0))
+        r.fail("ema_decay must be in [0, 1)");
+    if (tc.opponent_refresh_interval < 0)
+        r.fail("opponent_refresh_interval must be >= 0");
+    if (!tc.opponent_pool_dir.empty() && !std::filesystem::is_directory(tc.opponent_pool_dir))
+        r.fail("opponent_pool_dir not found: " + tc.opponent_pool_dir);
+    if (!tc.fixed_opponent_checkpoint.empty()) {
+        if (!std::isfinite(tc.past_opponent_probability) || tc.past_opponent_probability <= 0 ||
+            tc.past_opponent_probability > 1)
+            r.fail("fixed_opponent_checkpoint requires past_opponent_probability in (0,1]");
+        if (!std::filesystem::is_regular_file(tc.fixed_opponent_checkpoint+".model"))
+            r.fail("fixed opponent model file not found: "+tc.fixed_opponent_checkpoint+".model");
+    }
+
+    if (!std::isfinite(tc.counterfactual_start_probability) || tc.counterfactual_start_probability < 0 ||
+        tc.counterfactual_start_probability > 1 || !std::isfinite(tc.counterfactual_max_value_gap) ||
+        tc.counterfactual_max_value_gap < 0 || tc.counterfactual_max_value_gap > 1 ||
+        tc.counterfactual_root_copies < 1 || tc.counterfactual_root_copies > 156)
+        r.fail("invalid counterfactual probability, value gap or root copies");
+    if (tc.counterfactual_start_probability > 0 &&
+        (tc.td_mode != TDMode::kMCControl || m.game_variant != kGameVariant1v1))
+        r.fail("counterfactual starts require 1v1 mc_control training");
 
     // Evaluation (eval_interval == 0 means disabled, which is valid)
     if (tc.eval_interval < 0)
@@ -215,6 +275,10 @@ static ValidationResult validate_distil(const AppConfig& cfg) {
     }
 
     validate_self_play_common(sp, r, "distil.self_play.");
+    if (m.architecture == "margin_distribution")
+        r.fail("margin_distribution requires terminal self-play outcomes; unsupported in distillation");
+    if (m.auxiliary_duel_weight > 0)
+        r.fail("distil.student.auxiliary_duel_weight requires terminal self-play targets; unsupported in distillation");
     validate_model_common(m, r, "distil.student.");
     return r;
 }

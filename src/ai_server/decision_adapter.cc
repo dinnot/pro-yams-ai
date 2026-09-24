@@ -2,6 +2,8 @@
 
 #include <torch/torch.h>
 
+#include "engine/game_flow.h"
+#include "engine/scoring.h"
 #include "engine/tensor.h"
 
 template <typename Traits>
@@ -66,9 +68,46 @@ void encode_action_response(const SolverResult& result,
     }
 }
 
+template <typename Traits>
+void encode_placement_values(const GameStateT<Traits>& state,
+                             const GameContextT<Traits>& ctx,
+                             const PrecomputedTables& tables,
+                             const SolverBuffers& buffers,
+                             proyams::ai::ActionResponse* response) {
+    const int p = static_cast<int>(state.board.current_player);
+    const bool lucky_yams = yams_bonus_active<Traits>(state);
+    const int dice_id = get_dice_state_id(state.dice, tables);
+
+    for (int c = 0; c < buffers.num_legal_cells; ++c) {
+        const int col = buffers.cell_cols[c];
+        const int row = buffers.cell_rows[c];
+        const int score = lucky_yams
+            ? calculate_yams_bonus_score<Traits>(row, p, col, state.board, ctx)
+            : tables.score_tables.dice_score[dice_id][row];
+        const int req_idx = (score > 0 && buffers.req_map[c][score] != -1)
+                                ? buffers.req_map[c][score]
+                                : buffers.scratch_map[c];
+        if (req_idx < 0) continue;
+
+        auto* value = response->add_placement_values();
+        value->set_column(col);
+        value->set_row(row);
+        value->set_win_prob(buffers.evs[req_idx]);
+    }
+}
+
 template bool decide_action<Yams1v1>(const GameStateT<Yams1v1>&, const GameContextT<Yams1v1>&,
                                      const PrecomputedTables&, InferenceEngine&, SolverBuffers&,
                                      std::vector<float>&, SolverResult&, std::string*);
 template bool decide_action<Yams2v2>(const GameStateT<Yams2v2>&, const GameContextT<Yams2v2>&,
                                      const PrecomputedTables&, InferenceEngine&, SolverBuffers&,
                                      std::vector<float>&, SolverResult&, std::string*);
+
+template void encode_placement_values<Yams1v1>(const GameStateT<Yams1v1>&,
+                                               const GameContextT<Yams1v1>&,
+                                               const PrecomputedTables&, const SolverBuffers&,
+                                               proyams::ai::ActionResponse*);
+template void encode_placement_values<Yams2v2>(const GameStateT<Yams2v2>&,
+                                               const GameContextT<Yams2v2>&,
+                                               const PrecomputedTables&, const SolverBuffers&,
+                                               proyams::ai::ActionResponse*);

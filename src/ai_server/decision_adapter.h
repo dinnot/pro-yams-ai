@@ -46,3 +46,18 @@ bool decide_action(const GameStateT<Traits>& state,
 // design, see 16_ai_inference_server.md §4.1).
 void encode_action_response(const SolverResult& result,
                             proyams::ai::ActionResponse* response);
+
+// encode_placement_values<Traits> -- appends ActionResponse.placement_values:
+// the "place now" win probability of every cell the solver enumerated, read
+// straight from the afterstate EVs decide_action already evaluated (no extra
+// inference). Scores follow solver_resolve exactly: the current dice's raw
+// score, or the scratch afterstate when that score isn't placeable there, and
+// the wildcard score while Lucky Yams is active. Must be called with the
+// buffers of a successful decide_action on the same state/ctx. Cell legality
+// for the roll (e.g. Turbo once no reroll remains) is left to the caller.
+template <typename Traits>
+void encode_placement_values(const GameStateT<Traits>& state,
+                             const GameContextT<Traits>& ctx,
+                             const PrecomputedTables& tables,
+                             const SolverBuffers& buffers,
+                             proyams::ai::ActionResponse* response);

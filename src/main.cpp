@@ -1,5 +1,6 @@
 #include <atomic>
 #include <csignal>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <iostream>
@@ -84,6 +85,12 @@ static int run_training_variant(const AppConfig& cfg,
             std::cerr << "Error: no checkpoints found in " << cfg.resume_path << "\n";
             return 1;
         }
+        // Resume restores the optimizer's saved LR; PRO_YAMS_RESUME_LR overrides
+        // it for a manual step decay (e.g. annealing the tail of a long run).
+        if (const char* lr = std::getenv("PRO_YAMS_RESUME_LR")) {
+            loop.trainer().set_learning_rate(std::stod(lr));
+            std::cout << "Learning rate overridden on resume: " << lr << "\n";
+        }
     } else if (!cfg.checkpoint_path.empty()) {
         std::cout << "Initializing model weights from: " << cfg.checkpoint_path << "\n";
         if (!init_from_checkpoint<Traits>(loop, cfg.checkpoint_path)) {
@@ -110,6 +117,7 @@ static int run_training_variant(const AppConfig& cfg,
 // mode_train
 // ---------------------------------------------------------------------------
 static int mode_train(const AppConfig& cfg) {
+    if (cfg.training.seed) torch::manual_seed(*cfg.training.seed);
     torch::Device train_device  = torch::cuda::is_available()
                                   ? torch::Device(torch::kCUDA)
                                   : torch::Device(torch::kCPU);

@@ -1,5 +1,11 @@
 # Build output
 build/
+build-dp-risk/
+build-chance-return/
+
+# Python tooling caches
+__pycache__/
+*.pyc
 
 # Log files
 logs/
@@ -25,3 +31,28 @@ artifacts/endgame_pilot/
 # Baked deploy assets staged from the sibling pro-yams repo (see deploy/stage-assets.sh)
 deploy/assets/
 artifacts/endgame_2v2/
+
+# Isolated integrated DP duel feature experiment
+build-dp-duel/
+
+# Isolated auxiliary outcome supervision experiment
+build-aux-duel/
+build-column-residual/
+build-seeded-v4/
+
+build-margin-distribution/
+
+build-fixed-opponent/
+build-counterfactual-start/
+build-turn-flexibility/
+build-broad-pairs/
+build-broad-pairs-v2/
+build-midgame-policy-v1/
+build-paired-match-v1/
+build-frozen-residual/
+build-frozen-residual-v2/
+
+/build-boundary-access-v1/
+
+/build-boundary-residual-v1/
+build-long-v4/

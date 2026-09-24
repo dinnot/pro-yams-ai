@@ -76,6 +76,7 @@ void prune_old_checkpoints(const std::string& dir, int max_keep) {
         steps.erase(steps.begin());
         std::string stem = dir + "/checkpoint_step_" + std::to_string(old_step);
         fs::remove(stem + ".optimizer");
+        fs::remove(stem + ".auxiliary");
         fs::remove(stem + ".buffer");
     }
 }

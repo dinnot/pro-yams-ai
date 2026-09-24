@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include "engine/constants.h"
 #include "engine/game_state.h"
 #include "engine/game_context.h"
@@ -31,6 +32,10 @@ struct TrajectoryStepT {
     int8_t  player;                        // Which player made this placement
     double  pbrs_reward = 0.0;             // Potential-based reward shaping bonus
     bool    is_exploratory = false;        // True if an off-policy action was taken
+    // Opt-in MC-control collection. `value` is then the unconditional pre-roll
+    // expectation, including Lucky Yams, under the actual turn's model.
+    double chance_realized_value = std::numeric_limits<double>::quiet_NaN();
+    bool chance_control_valid = false;
 };
 
 using TrajectoryStep   = TrajectoryStepT<Yams1v1>;
@@ -76,6 +81,10 @@ struct GameInstanceT {
     // === Past-opponent rotation ===
     bool use_past_opponent      = false;
     int  past_opponent_player   = -1;  // 0 or 1 when active (1v1); -1 otherwise
+
+    int counterfactual_threshold = -1;
+    bool counterfactual_applied = false;
+    int first_training_step = 0;
 
     // === Per-game heuristic variant ===
     HeuristicVersion heuristic_version = HeuristicVersion::V2;

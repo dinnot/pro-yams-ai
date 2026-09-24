@@ -11,6 +11,14 @@ add_executable(golden_gen golden_gen.cc)
 target_link_libraries(golden_gen PRIVATE engine heuristic solver nlohmann_json::nlohmann_json)
 target_include_directories(golden_gen PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
+# Function-preserving MLP expansion for an isolated capacity experiment.
+add_executable(expand_mlp_1v1 expand_mlp_1v1.cc)
+add_executable(add_column_residual_1v1 add_column_residual_1v1.cc)
+target_link_libraries(add_column_residual_1v1 PRIVATE model engine nlohmann_json::nlohmann_json ${TORCH_LIBRARIES})
+target_include_directories(add_column_residual_1v1 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(expand_mlp_1v1 PRIVATE model nlohmann_json::nlohmann_json)
+target_include_directories(expand_mlp_1v1 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
 # tensor_fixture_gen — T58 (pro-yams TS tensor port) validation fixture
 # generator. Same dependency shape as golden_gen (no libtorch): plays games
 # with a heuristic/random policy mix and records generate_tensor() output at
@@ -278,3 +286,71 @@ target_link_libraries(model_soup_2v2 PRIVATE
     ${TORCH_LIBRARIES}
 )
 target_include_directories(model_soup_2v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(model_soup_1v1 model_soup_2v2.cc)
+target_compile_definitions(model_soup_1v1 PRIVATE MODEL_SOUP_1V1)
+target_link_libraries(model_soup_1v1 PRIVATE model engine solver yaml-cpp::yaml-cpp ${TORCH_LIBRARIES})
+target_include_directories(model_soup_1v1 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(policy_match_1v1 policy_match_1v1.cc)
+target_link_libraries(policy_match_1v1 PRIVATE eval model engine solver nlohmann_json::nlohmann_json ${TORCH_LIBRARIES})
+target_include_directories(policy_match_1v1 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(target_ab_1v1 target_ab_1v1.cc)
+target_link_libraries(target_ab_1v1 PRIVATE self_play model engine solver nlohmann_json::nlohmann_json ${TORCH_LIBRARIES})
+target_include_directories(target_ab_1v1 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(model_logit_scale_1v1 model_logit_scale_1v1.cc)
+target_link_libraries(model_logit_scale_1v1 PRIVATE model engine solver ${TORCH_LIBRARIES})
+target_include_directories(model_logit_scale_1v1 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(final_placement_match_1v1 policy_match_1v1.cc)
+target_compile_definitions(final_placement_match_1v1 PRIVATE FINAL_PLACEMENT_SEARCH)
+target_link_libraries(final_placement_match_1v1 PRIVATE eval model engine solver nlohmann_json::nlohmann_json ${TORCH_LIBRARIES})
+target_include_directories(final_placement_match_1v1 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(branch_rollout_1v1 branch_rollout_1v1.cc)
+target_link_libraries(branch_rollout_1v1 PRIVATE model engine solver nlohmann_json::nlohmann_json ${TORCH_LIBRARIES})
+target_include_directories(branch_rollout_1v1 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(branch_rollout_turn_coupled_1v1 branch_rollout_1v1.cc)
+target_compile_definitions(branch_rollout_turn_coupled_1v1 PRIVATE TURN_COUPLED_ROLLOUT)
+target_link_libraries(branch_rollout_turn_coupled_1v1 PRIVATE model engine solver nlohmann_json::nlohmann_json ${TORCH_LIBRARIES})
+target_include_directories(branch_rollout_turn_coupled_1v1 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(train_midgame_branches_1v1 train_midgame_branches_1v1.cc)
+target_link_libraries(train_midgame_branches_1v1 PRIVATE model engine solver nlohmann_json::nlohmann_json ${TORCH_LIBRARIES})
+target_include_directories(train_midgame_branches_1v1 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(export_dp_risk_1v1 export_dp_risk_1v1.cc)
+target_link_libraries(export_dp_risk_1v1 PRIVATE engine solver nlohmann_json::nlohmann_json)
+target_include_directories(export_dp_risk_1v1 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(export_dp_risk_states_1v1 export_dp_risk_states_1v1.cc)
+target_link_libraries(export_dp_risk_states_1v1 PRIVATE engine solver nlohmann_json::nlohmann_json)
+target_include_directories(export_dp_risk_states_1v1 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+if(PRO_YAMS_DP_RISK_EXPERIMENT AND NOT PRO_YAMS_DP_DUEL_EXPERIMENT)
+  add_executable(verify_dp_risk_v3 verify_dp_risk_v3.cc)
+  target_link_libraries(verify_dp_risk_v3 PRIVATE engine solver)
+  target_include_directories(verify_dp_risk_v3 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+endif()
+
+if(PRO_YAMS_DP_DUEL_EXPERIMENT)
+  add_executable(export_dp_duel_1v1 export_dp_duel_1v1.cc)
+  target_link_libraries(export_dp_duel_1v1 PRIVATE engine solver nlohmann_json::nlohmann_json)
+  target_include_directories(export_dp_duel_1v1 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+endif()
+
+add_executable(add_margin_distribution_1v1 add_margin_distribution_1v1.cc)
+target_link_libraries(add_margin_distribution_1v1 PRIVATE model engine solver nlohmann_json::nlohmann_json ${TORCH_LIBRARIES})
+target_include_directories(add_margin_distribution_1v1 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+add_executable(capture_midgame_roots_1v1 capture_midgame_roots_1v1.cc)
+target_compile_definitions(capture_midgame_roots_1v1 PRIVATE FINAL_PLACEMENT_SEARCH)
+target_link_libraries(capture_midgame_roots_1v1 PRIVATE model eval solver heuristic engine nlohmann_json::nlohmann_json)
+add_executable(branch_rollout_broad_1v1 branch_rollout_broad_1v1.cc)
+target_compile_definitions(branch_rollout_broad_1v1 PRIVATE TURN_COUPLED_ROLLOUT)
+target_link_libraries(branch_rollout_broad_1v1 PRIVATE model eval solver heuristic engine nlohmann_json::nlohmann_json)
+add_executable(train_midgame_pairs_1v1 train_midgame_pairs_1v1.cc)
+target_link_libraries(train_midgame_pairs_1v1 PRIVATE model solver engine nlohmann_json::nlohmann_json)

@@ -204,3 +204,43 @@ TEST(IntegrationTest, RecycleGame_RunsAgain) {
     ASSERT_NE(done2, nullptr);
     EXPECT_EQ(done2->trajectory_length, GameInstance::kMaxTrajectorySteps);
 }
+
+#include "self_play/random_seed.h"
+#include "engine/game_flow.h"
+
+TEST(IntegrationTest, SeededAndLegacyInitialGamesUseTheirExpectedStreams) {
+    ensure_init();
+    for(std::optional<uint64_t> root:{std::optional<uint64_t>{},std::optional<uint64_t>{3280000000ULL}}) {
+        SelfPlayConfig cfg;cfg.num_workers=2;cfg.num_games=4;cfg.max_inference_batch=1024;
+        cfg.min_games_per_batch=1;cfg.seed=root;
+        SolverConfig solver;
+        SelfPlayOrchestrator orch(cfg,*g_tables,*g_engine,solver);orch.start();
+        std::vector<GameInstance*> completed;
+        auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(60);
+        while(completed.size()<4 && std::chrono::steady_clock::now()<deadline) {
+            GameInstance* buffer[4];int n=orch.collect_completed(buffer,4);
+            for(int i=0;i<n;++i)completed.push_back(buffer[i]);
+            if(!n)std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        orch.stop();ASSERT_EQ(completed.size(),4);
+        for(auto* game:completed) {
+            uint64_t seed=root?training_random::derive(*root,training_random::Stream::Game,game->game_id)
+                :0x1234567890ABCDEFULL+static_cast<uint64_t>(game->game_id)*6364136223846793005ULL;
+            RNG rng(seed);GameState expected{};GameContext context{};init_game<Yams1v1>(expected,context,rng);
+            for(int c=0;c<6;++c)EXPECT_EQ(game->state.board.coefficients[c],expected.board.coefficients[c]);
+            EXPECT_EQ(game->trajectory[0].player,expected.board.current_player);
+        }
+    }
+}
+
+TEST(IntegrationTest, ExperimentSeedSeparatesGameReplayAndOpponentStreams) {
+    using namespace training_random;
+    const uint64_t root=3280000000ULL;
+    EXPECT_NE(derive(root,Stream::Game),derive(root+1,Stream::Game));
+    EXPECT_NE(derive(root,Stream::Game),derive(root,Stream::Replay));
+    EXPECT_NE(derive(root,Stream::Replay),derive(root,Stream::Opponent));
+    RNG first(derive(root,Stream::Replay)),repeat(derive(root,Stream::Replay));
+    for(int i=0;i<100;++i)EXPECT_EQ(first.next(),repeat.next());
+    // The first recycled game's index follows every initial game slot.
+    EXPECT_NE(derive(root,Stream::Game,127),derive(root,Stream::Game,128));
+}

@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 
@@ -78,7 +79,72 @@ void expect_well_formed_first_decision(int model_input_size) {
     }
 }
 
+template <typename Traits>
+void expect_placement_values_cover_legal_cells(int rolls_left) {
+    RNG rng(11);
+    GameStateT<Traits> state;
+    GameContextT<Traits> ctx;
+    init_game<Traits>(state, ctx, rng);
+    state.rolls_left = static_cast<int8_t>(rolls_left);
+
+    auto engine = make_dummy_engine<Traits>(Traits::kTensorSize);
+    SolverBuffers buffers{};
+    std::vector<float> tensor_buffer(
+        static_cast<size_t>(kMaxAfterstateRequests) * Traits::kTensorSize);
+    SolverResult result{};
+    std::string error;
+    ASSERT_TRUE(decide_action<Traits>(state, ctx, g_tables, *engine, buffers,
+                                      tensor_buffer, result, &error))
+        << error;
+
+    proyams::ai::ActionResponse response;
+    encode_action_response(result, &response);
+    encode_placement_values<Traits>(state, ctx, g_tables, buffers, &response);
+
+    ASSERT_EQ(response.placement_values_size(), buffers.num_legal_cells);
+    bool chosen_listed = false;
+    for (int i = 0; i < response.placement_values_size(); ++i) {
+        const auto& value = response.placement_values(i);
+        EXPECT_EQ(value.column(), buffers.cell_cols[i]);
+        EXPECT_EQ(value.row(), buffers.cell_rows[i]);
+        EXPECT_GE(value.win_prob(), 0.0);
+        EXPECT_LE(value.win_prob(), 1.0);
+        if (result.should_place && value.column() == result.placement.column &&
+            value.row() == result.placement.row) {
+            chosen_listed = true;
+        }
+    }
+    if (result.should_place) EXPECT_TRUE(chosen_listed);
+
+    // action_win_prob (set by the service from expected_value): a placement's
+    // value is exactly its cell's; a hold's can't be worse than stopping now.
+    double best_place = 0.0;
+    double chosen_place = -1.0;
+    for (const auto& value : response.placement_values()) {
+        if (value.column() == kColTurbo && rolls_left == 0) continue;
+        best_place = std::max(best_place, value.win_prob());
+        if (result.should_place && value.column() == result.placement.column &&
+            value.row() == result.placement.row) {
+            chosen_place = value.win_prob();
+        }
+    }
+    if (result.should_place) {
+        EXPECT_DOUBLE_EQ(result.expected_value, chosen_place);
+    } else {
+        EXPECT_GE(result.expected_value, best_place - 1e-9);
+    }
+}
+
 }  // namespace
+
+TEST_F(DecisionAdapterTest, PlacementValuesCoverLegalCells1v1) {
+    expect_placement_values_cover_legal_cells<Yams1v1>(2);
+    expect_placement_values_cover_legal_cells<Yams1v1>(0);
+}
+
+TEST_F(DecisionAdapterTest, PlacementValuesCoverLegalCells2v2) {
+    expect_placement_values_cover_legal_cells<Yams2v2>(1);
+}
 
 TEST_F(DecisionAdapterTest, FirstDecision1v1_MatchingInputSize) {
     expect_well_formed_first_decision<Yams1v1>(Yams1v1::kTensorSize);

@@ -15,6 +15,9 @@ message ActionRequest {
   repeated int32 dice = 5; // 5, sorted
   int32 rolls_left = 6; // 2|1|0
   int32 difficulty = 7; // reserved; MVP ignores (single level, AI-1)
+  // Also return placement_values. Off for live AI turns, which only need the
+  // action; servers that predate the field ignore it and send none.
+  bool include_placement_values = 8;
 }
 
 message Reroll {
@@ -26,11 +29,26 @@ message Place {
   int32 row = 2;
 }
 
+// Win probability, for the current player's team, of placing the request's
+// dice in one cell right now (Lucky Yams: at its wildcard score).
+message PlacementValue {
+  int32 column = 1;
+  int32 row = 2;
+  double win_prob = 3; // 0..1
+}
+
 message ActionResponse {
   oneof action {
     Reroll reroll = 1; // bits over the SORTED dice sent in the request
     Place place = 2; // { int32 column, int32 row }
   }
+  // Only when include_placement_values was set: every cell the solver could
+  // place in with these dice, whatever the chosen action. The caller filters
+  // by its own legality for the roll (e.g. Turbo after the last reroll).
+  repeated PlacementValue placement_values = 3;
+  // Only when include_placement_values was set: win probability of the chosen
+  // action -- for a reroll, expected over the rolls still to come.
+  optional double action_win_prob = 4;
 }
 
 service YamsAI {

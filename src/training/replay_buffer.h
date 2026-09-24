@@ -69,7 +69,11 @@ public:
 
     /// Sample directly into model input/target arrays. This avoids a second
     /// full TrainingSample copy in the training loop for large 2v2 batches.
-    int sample_batch_arrays(float* states, double* targets, int count, RNG& rng) const {
+    int sample_batch_arrays(float* states, double* targets, int count, RNG& rng,
+                            float* auxiliary_targets = nullptr) const {
+#ifndef PRO_YAMS_AUX_DUEL_EXPERIMENT
+        if (auxiliary_targets) throw std::invalid_argument("auxiliary replay payload is disabled");
+#endif
         std::lock_guard<std::mutex> lock(mutex_);
         int n = std::min(total_added_, capacity_);
         if (n <= 0) return 0;
@@ -81,6 +85,10 @@ public:
             std::memcpy(states + static_cast<size_t>(i) * kTSize,
                         s.state, kTSize * sizeof(float));
             targets[static_cast<size_t>(i)] = s.target;
+#ifdef PRO_YAMS_AUX_DUEL_EXPERIMENT
+            if (auxiliary_targets)
+                std::memcpy(auxiliary_targets+static_cast<size_t>(i)*6,s.auxiliary_duel.data(),6*sizeof(float));
+#endif
         }
         return actual;
     }
@@ -96,14 +104,18 @@ public:
 
     // -- Binary file format -------------------------------------------------
     //   [0]   uint32_t  magic    = 0x52504C42 ("RPLB")
-    //   [4]   uint32_t  version  = 1
+    //   [4]   uint32_t  version  = 1 (ordinary) / 2 (auxiliary payload)
     //   [8]   int32_t   capacity
     //   [12]  int32_t   size
     //   [16]  int32_t   write_pos
     //   [20]  int32_t   padding (reserved)
     //   [24]  Sample[size]  — stored in logical order (oldest first)
     static constexpr uint32_t kMagic   = 0x52504C42u;
+#ifdef PRO_YAMS_AUX_DUEL_EXPERIMENT
+    static constexpr uint32_t kVersion = 2u; // Payload appends six terminal-column targets.
+#else
     static constexpr uint32_t kVersion = 1u;
+#endif
 
     /// Save to binary file. Throws std::runtime_error on I/O failure.
     void save(const std::string& path) const {

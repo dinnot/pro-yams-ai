@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <optional>
 #include <vector>
 
 #include "model/model_config.h"
@@ -70,6 +71,9 @@ inline bool lr_backoff_improving(const std::vector<double>& history,
 // TrainingConfig — all hyperparameters for the training loop.
 // ---------------------------------------------------------------------------
 struct TrainingConfig {
+    // Unset preserves legacy RNG streams; --seed in train mode sets this.
+    // A root seed does not make asynchronous scheduling or resume bitwise deterministic.
+    std::optional<uint64_t> seed;
     // --- Self-play orchestration ---
     SelfPlayConfig self_play;  // num_workers, num_games, batch params
 
@@ -115,9 +119,27 @@ struct TrainingConfig {
 
     // --- Past-opponent rotation (catastrophic-forgetting mitigation) ---
     // Probability that a freshly-recycled game pits the current model against
-    // a randomly-chosen older checkpoint (uniform over the newest 5 on disk).
+    // an older checkpoint sampled from the checkpoint directory at refreshes.
     // 0.0 disables the feature.
     double past_opponent_probability = 0.0;
+    // Optional checkpoint stem loaded once as the opponent for recycled games.
+    // Empty keeps historical rotation. The initial game cohort retains its
+    // existing self-play initialization. Explicit fixed-load errors propagate.
+    std::string fixed_opponent_checkpoint;
+    // Optional directory sampled for historical opponents instead of
+    // checkpoint_dir (a fixed league). Empty keeps the checkpoint directory.
+    std::string opponent_pool_dir;
+    // Training steps between opponent re-draws; 0 re-draws only at checkpoints.
+    int opponent_refresh_interval = 0;
+    // Opt-in: self-play plays with an exponential moving average of the
+    // weights (decay per training step); EMA snapshots are saved under
+    // <checkpoint_dir>/ema/. 0 disables (self-play uses the raw weights).
+    double ema_decay = 0.0;
+    // Opt-in one-turn exploring starts; repeated root rows adjust its loss weight.
+    double counterfactual_start_probability = 0;
+    double counterfactual_max_value_gap = .01;
+    int counterfactual_root_copies = 1;
+
 
     // --- Evaluation ---
     int eval_interval = 1000;   // Training steps between evaluation runs

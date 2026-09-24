@@ -4,10 +4,74 @@
 #include "engine/tensor.h"
 
 #include <cmath>
+#include <chrono>
+#include <limits>
 #include <filesystem>
 #include <vector>
 
 static torch::Device cpu_device() { return torch::Device(torch::kCPU); }
+
+TEST(TrainerTest, CorrectedRegressionKeepsFiniteTargetsOutsideUnitInterval) {
+    for (bool unclipped : {false, true}) {
+        ModelConfig cfg;
+        cfg.input_size = 3;
+        cfg.hidden_layers = 1;
+        cfg.hidden_width = 4;
+        cfg.output_activation = "sigmoid";
+        cfg.loss_function = "mse";
+        cfg.unclipped_regression_targets = unclipped;
+        ModelTrainer trainer(cfg, cpu_device());
+        {
+            torch::NoGradGuard guard;
+            for (auto& p : trainer.model_mut().parameters()) p.zero_();
+        }
+        const float states[6] = {0, 0, 0, 0, 0, 0};
+        const double targets[2] = {-1.0, 2.0};
+        trainer.train_step(states, targets, 2);
+        // Prediction is .5 for both states: loss is 2.25 without clipping,
+        // versus .25 through the unchanged ordinary probability-target path.
+        EXPECT_NEAR(trainer.wait_until_step_complete(), unclipped ? 2.25 : 0.25, 1e-7);
+    }
+}
+
+TEST(TrainerTest, UnclippedRegressionRejectsBCEAndNonfiniteTargets) {
+    ModelConfig cfg;
+    cfg.input_size = 3;
+    cfg.hidden_layers = 1;
+    cfg.hidden_width = 4;
+    cfg.output_activation = "sigmoid";
+    cfg.loss_function = "bce";
+    cfg.unclipped_regression_targets = true;
+    EXPECT_THROW(ModelTrainer(cfg, cpu_device()), std::invalid_argument);
+    cfg.loss_function = "mse";
+    ModelTrainer trainer(cfg, cpu_device());
+    const float states[3] = {0, 0, 0};
+    const double targets[1] = {std::numeric_limits<double>::infinity()};
+    EXPECT_THROW(trainer.train_step(states, targets, 1), std::invalid_argument);
+}
+
+TEST(TrainerTest, FullResumeRejectsDifferentTargetSchemeButWarmStartAllowsIt) {
+    ModelConfig cfg;
+    cfg.input_size = 3;
+    cfg.hidden_layers = 1;
+    cfg.hidden_width = 4;
+    cfg.output_activation = "sigmoid";
+    cfg.loss_function = "mse";
+    ModelTrainer bounded(cfg, cpu_device());
+    const auto path = (std::filesystem::temp_directory_path() / ("chance_resume_" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))).string();
+    bounded.save_checkpoint(path, 0, 0, 0);
+    cfg.unclipped_regression_targets = true;
+    ModelTrainer corrected(cfg, cpu_device());
+    EXPECT_NO_THROW(corrected.load_weights(path));
+    int step; double temperature, epsilon;
+    EXPECT_THROW(corrected.load_checkpoint(path, step, temperature, epsilon), std::runtime_error);
+    corrected.save_checkpoint(path, 0, 0, 0);
+    EXPECT_NO_THROW(corrected.load_checkpoint(path, step, temperature, epsilon));
+    EXPECT_THROW(bounded.load_checkpoint(path, step, temperature, epsilon), std::runtime_error);
+    std::filesystem::remove(path + ".model");
+    std::filesystem::remove(path + ".optimizer");
+}
 
 // ---------------------------------------------------------------------------
 // Basic construction
@@ -413,4 +477,107 @@ TEST(TrainerTest, LearningRate_PersistsAcrossCheckpoint) {
         << "Backed-off LR was not restored from the optimizer checkpoint";
 
     fs::remove_all(tmpdir);
+}
+
+TEST(TrainerTest, AuxiliaryLossTrainsSharedFeaturesAndResumesWithoutChangingInferenceGraph) {
+    ModelConfig cfg;
+    cfg.input_size=3; cfg.hidden_layers=1; cfg.hidden_width=4;
+    cfg.output_activation="sigmoid"; cfg.loss_function="bce";
+    cfg.auxiliary_duel_weight=.25;
+    ModelTrainer trainer(cfg,cpu_device());
+    {
+        torch::NoGradGuard guard;
+        for (auto& item:trainer.model_mut().named_parameters()) {
+            if (item.key().find("hidden_blocks") == 0) item.value().fill_(1);
+            else item.value().zero_();
+        }
+    }
+    const float states[6]={1,0,0,0,1,0}; const double labels[2]={.5,.5};
+    const float auxiliary[12]={1,1,1,1,1,1,1,1,1,1,1,1};
+    const auto hidden=trainer.model_mut().named_parameters()["hidden_blocks.0.weight"].detach().clone();
+    EXPECT_THROW(trainer.train_step(states,labels,2),std::invalid_argument);
+    trainer.train_step(states,labels,2,auxiliary);
+    EXPECT_NEAR(trainer.wait_until_step_complete(),std::log(2.0)+.25,1e-7);
+    trainer.train_step(states,labels,2,auxiliary); trainer.wait_until_step_complete();
+    EXPECT_GT((hidden-trainer.model_mut().named_parameters()["hidden_blocks.0.weight"]).abs().max().item<double>(),0);
+    const auto stem=(std::filesystem::temp_directory_path()/("aux_resume_"+
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))).string();
+    trainer.save_checkpoint(stem,2,.001,0);
+    ModelTrainer restored(cfg,cpu_device()); int step;double temperature,epsilon;
+    restored.load_checkpoint(stem,step,temperature,epsilon,true);
+    trainer.train_step(states,labels,2,auxiliary);
+    restored.train_step(states,labels,2,auxiliary);
+    EXPECT_NEAR(trainer.wait_until_step_complete(),restored.wait_until_step_complete(),1e-9);
+    auto restored_parameters=restored.model_mut().named_parameters();
+    for (auto& p:trainer.model_mut().named_parameters())
+        EXPECT_TRUE(torch::equal(p.value(),restored_parameters[p.key()]));
+    auto inference_cfg=ModelTrainer::config_from_checkpoint(stem);
+    EXPECT_DOUBLE_EQ(inference_cfg.auxiliary_duel_weight,0);
+    std::filesystem::remove(stem+".auxiliary");
+    ModelTrainer inference(inference_cfg,cpu_device());
+    EXPECT_NO_THROW(inference.load_weights(stem));
+    EXPECT_EQ(inference.model().named_parameters().size(),trainer.model().named_parameters().size());
+    EXPECT_THROW(restored.load_checkpoint(stem,step,temperature,epsilon,true),c10::Error);
+    EXPECT_THROW(inference.load_checkpoint(stem,step,temperature,epsilon),std::runtime_error);
+    std::filesystem::remove(stem+".model");std::filesystem::remove(stem+".optimizer");
+}
+
+TEST(TrainerTest, AuxiliaryTargetsRejectNonfiniteValuesBeforeSubmittingWork) {
+    ModelConfig cfg;cfg.input_size=3;cfg.hidden_layers=1;cfg.hidden_width=4;
+    cfg.output_activation="sigmoid";cfg.loss_function="bce";cfg.auxiliary_duel_weight=.25;
+    ModelTrainer trainer(cfg,cpu_device());
+    const float states[3]={0,0,0};const double labels[1]={.5};
+    float auxiliary[6]={0,0,0,0,0,0};auxiliary[2]=std::numeric_limits<float>::quiet_NaN();
+    EXPECT_THROW(trainer.train_step(states,labels,1,auxiliary),std::invalid_argument);
+    EXPECT_EQ(trainer.training_step_count(),0);
+    auxiliary[2]=0;
+    EXPECT_NO_THROW(trainer.train_step(states,labels,1,auxiliary));
+    EXPECT_TRUE(std::isfinite(trainer.wait_until_step_complete()));
+}
+
+// ---------------------------------------------------------------------------
+// EMA: first update snapshots the weights; later updates blend
+// ema = d*ema + (1-d)*w; the EMA clone carries those weights while the live
+// model is untouched.
+// ---------------------------------------------------------------------------
+TEST(TrainerTest, EmaTracksWeightsAndClonesWithoutTouchingLiveModel) {
+    ModelConfig cfg;
+    cfg.hidden_layers = 2;
+    cfg.hidden_width  = 64;
+    ModelTrainer trainer(cfg, cpu_device());
+    ASSERT_FALSE(trainer.has_ema());
+
+    auto snapshot = [&] {
+        std::vector<torch::Tensor> out;
+        for (const auto& p : trainer.model().parameters()) out.push_back(p.detach().clone());
+        return out;
+    };
+    const auto w0 = snapshot();
+    trainer.update_ema(0.9);
+    ASSERT_TRUE(trainer.has_ema());
+
+    int batch_size = 32;
+    std::vector<float>  states(batch_size * kTensorSize);
+    std::vector<double> targets(batch_size);
+    for (int i = 0; i < batch_size; ++i) {
+        for (int j = 0; j < kTensorSize; ++j)
+            states[i * kTensorSize + j] = static_cast<float>(rand()) / RAND_MAX;
+        targets[i] = (i % 2 == 0) ? 1.0 : 0.0;
+    }
+    trainer.train_step(states.data(), targets.data(), batch_size);
+    trainer.wait_until_step_complete();
+    const auto w1 = snapshot();
+    trainer.update_ema(0.9);
+
+    auto ema = trainer.clone_ema_for_inference(cpu_device());
+    auto ep = ema->parameters();
+    bool moved = false;
+    for (size_t i = 0; i < ep.size(); ++i) {
+        auto expected = 0.9 * w0[i] + 0.1 * w1[i];
+        EXPECT_TRUE(torch::allclose(ep[i], expected, 1e-6, 1e-7)) << "param " << i;
+        moved = moved || !torch::equal(w0[i], w1[i]);
+    }
+    EXPECT_TRUE(moved) << "train_step did not change the weights";
+    const auto live = snapshot();
+    for (size_t i = 0; i < live.size(); ++i) EXPECT_TRUE(torch::equal(live[i], w1[i]));
 }

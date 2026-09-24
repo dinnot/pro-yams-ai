@@ -188,10 +188,21 @@ TEST(TensorTraits, Yams1v1_TensorSizes) {
     // V1 layout (frozen) is the prefix; Group G is appended for V2.
     EXPECT_EQ(Yams1v1::kTensorSizeV1, 986);
     EXPECT_EQ(Yams1v1::kGroupGSize, 24);          // 2 * 2 players * 6 cols
-    EXPECT_EQ(Yams1v1::kTensorSize, 986 + 24);    // latest = 1010
+    EXPECT_EQ(Yams1v1::kTensorSizeV2, 986 + 24);
+#ifdef PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT
+    EXPECT_EQ(Yams1v1::kTensorSize, 1356);
+#elif defined(PRO_YAMS_DP_DUEL_EXPERIMENT)
+    EXPECT_EQ(Yams1v1::kTensorSize, 1340);
+    EXPECT_EQ(tensor_size_for_version<Yams1v1>(3), 1208);
+#elif defined(PRO_YAMS_DP_RISK_EXPERIMENT)
+    EXPECT_EQ(Yams1v1::kTensorSize, 1208);
+#else
+    EXPECT_EQ(Yams1v1::kTensorSize, 1010);
+#endif
     EXPECT_EQ(Yams1v1::kNumPairings, 1);
     EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionV1), 986);
-    EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionLatest), 1010);
+    EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionV2), 1010);
+    EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionLatest), Yams1v1::kTensorSize);
 }
 
 TEST(TensorTraits, Yams2v2_TensorSizes) {

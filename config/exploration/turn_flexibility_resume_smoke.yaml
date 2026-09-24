@@ -1,0 +1,5 @@
+num_steps: 3
+training:
+  checkpoint_dir: checkpoints/exploration_1v1/turn_flexibility_resume_smoke
+  log_dir: logs/exploration_1v1/turn_flexibility_resume_smoke
+  log_path: logs/exploration_1v1/turn_flexibility_resume_smoke/training_log.csv

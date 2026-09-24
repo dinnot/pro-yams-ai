@@ -25,6 +25,7 @@
 // rather than trusted.
 // ---------------------------------------------------------------------------
 #include <cmath>
+#include <filesystem>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -37,14 +38,20 @@
 #include "tools/endgame_baseline_contract.h"
 
 int main(int argc, char** argv) {
+    torch::set_num_threads(1);
     std::vector<std::string> ckpts;
     std::string baseline_config, out;
+    // Optional resume metadata, so the soup can seed a --resume directory.
+    int out_step = 0;
+    double out_temperature = 0.0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto nxt = [&]() { return std::string(argv[++i]); };
         if (a == "--checkpoint") ckpts.push_back(nxt());
         else if (a == "--baseline-config") baseline_config = nxt();
         else if (a == "--out") out = nxt();
+        else if (a == "--step") out_step = std::stoi(nxt());
+        else if (a == "--temperature") out_temperature = std::stod(nxt());
     }
     if (ckpts.size() < 2 || out.empty() || baseline_config.empty()) {
         std::fprintf(stderr,
@@ -60,7 +67,16 @@ int main(int argc, char** argv) {
         cfg.output_activation =
             endgame_tool::load_baseline_contract(baseline_config).output_activation;
     }
-    endgame_tool::validate_baseline_contract<Yams2v2>(baseline_config, cfg);
+#ifdef MODEL_SOUP_1V1
+    using Traits = Yams1v1;
+#else
+    using Traits = Yams2v2;
+#endif
+    endgame_tool::validate_baseline_contract<Traits>(baseline_config, cfg);
+    if (std::filesystem::exists(out + ".model")) {
+        std::fprintf(stderr, "refusing to overwrite %s.model\n", out.c_str());
+        return 2;
+    }
 
     ModelTrainer acc(cfg, device);
     acc.load_weights(ckpts[0]);
@@ -86,7 +102,9 @@ int main(int argc, char** argv) {
                 endgame_tool::load_baseline_contract(baseline_config).output_activation;
         }
         if (c2.input_size != cfg.input_size || c2.hidden_width != cfg.hidden_width ||
-            c2.hidden_layers != cfg.hidden_layers) {
+            c2.hidden_layers != cfg.hidden_layers || c2.architecture != cfg.architecture ||
+            c2.game_variant != cfg.game_variant || c2.tensor_version != cfg.tensor_version ||
+            c2.output_activation != cfg.output_activation) {
             std::fprintf(stderr, "architecture mismatch at %s -- cannot soup\n",
                          ckpts[m].c_str());
             return 2;
@@ -116,7 +134,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    acc.save_checkpoint(out, 0, 0.0, 0.0);
+    acc.save_checkpoint(out, out_step, out_temperature, 0.0);
     std::printf("\nsouped %zu checkpoints -> %s\n", ckpts.size(), out.c_str());
     std::printf("If the distances above are a large fraction of the weight norm, the\n"
                 "models are NOT in one basin and this soup is meaningless.\n");

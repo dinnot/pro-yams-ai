@@ -1,4 +1,5 @@
 #include "training/training_loop.h"
+#include "self_play/random_seed.h"
 
 #include <algorithm>
 #include <cassert>
@@ -7,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -126,11 +128,20 @@ TrainingLoopT<Traits>::TrainingLoopT(const TrainingConfig& config,
       tables_(tables),
       train_device_(training_device),
       infer_device_(inference_device),
+      opponent_rng_(config.seed ? training_random::derive(*config.seed,training_random::Stream::Opponent)
+                                : 0xA5A5A5A5C3C3C3C3ULL),
       temperature_(config.initial_temperature),
       epsilon_(config.initial_epsilon),
       heuristic_weight_(config.initial_heuristic_weight),
-      sample_rng_(0xDEADBEEF12345678ULL),
-      start_time_(std::chrono::steady_clock::now()) {
+      start_time_(std::chrono::steady_clock::now()),
+      sample_rng_(config.seed ? training_random::derive(*config.seed,training_random::Stream::Replay)
+                             : 0xDEADBEEF12345678ULL) {
+#ifdef PRO_YAMS_DP_RISK_EXPERIMENT
+    if constexpr (std::is_same_v<Traits, Yams1v1>) {
+        if (tables_.dp_tables.distilled || tables_.dp_tables.dp_t5.empty())
+            throw std::runtime_error("V3 self-play training requires dense DP second moments");
+    }
+#endif
     // Defensive checks: the ModelConfig must agree with the trait it's being
     // instantiated for. A mismatch here would surface much later as a tensor
     // shape error at the first inference call.
@@ -144,6 +155,31 @@ TrainingLoopT<Traits>::TrainingLoopT(const TrainingConfig& config,
     buffer_ = std::make_unique<Buffer>(config_.replay_capacity);
 
     ModelConfig mc = config_.model;
+    if (!std::isfinite(config_.counterfactual_start_probability) || config_.counterfactual_start_probability < 0 ||
+        config_.counterfactual_start_probability > 1 || !std::isfinite(config_.counterfactual_max_value_gap) ||
+        config_.counterfactual_max_value_gap < 0 || config_.counterfactual_max_value_gap > 1 ||
+        config_.counterfactual_root_copies < 1 || config_.counterfactual_root_copies > 156 ||
+        (config_.counterfactual_start_probability > 0 &&
+         (config_.td_mode != TDMode::kMCControl || mc.game_variant != kGameVariant1v1)))
+        throw std::invalid_argument("invalid counterfactual training configuration");
+    if ((config_.td_mode == TDMode::kMarginMC) != (mc.loss_function == "margin_ce") ||
+        (config_.td_mode == TDMode::kMarginMC &&
+         (mc.architecture != "margin_distribution" || mc.game_variant != kGameVariant1v1 ||
+          config_.use_duel_margin_maximization || config_.use_pbrs || config_.initial_heuristic_weight != 0)))
+        throw std::invalid_argument("margin_mc requires unshaped 1v1 margin_distribution/margin_ce training");
+    if (!config_.fixed_opponent_checkpoint.empty() &&
+        (!std::isfinite(config_.past_opponent_probability) || config_.past_opponent_probability <= 0 ||
+         config_.past_opponent_probability > 1))
+        throw std::invalid_argument("fixed opponent requires past_opponent_probability in (0,1]");
+    if (config_.td_mode == TDMode::kMCControl) {
+        if (mc.game_variant != kGameVariant1v1 || mc.loss_function != "mse" ||
+            mc.output_activation != "sigmoid" || config_.initial_temperature != 0.0 ||
+            config_.min_temperature != 0.0 || config_.temperature_decay_start_value != 0.0 ||
+            config_.initial_epsilon != 0.0 || config_.initial_heuristic_weight != 0.0 ||
+            config_.use_duel_margin_maximization || config_.use_pbrs)
+            throw std::invalid_argument("mc_control requires greedy unshaped 1v1 sigmoid MSE training");
+        mc.unclipped_regression_targets = true;
+    }
     mc.debug_mode = config_.debug_mode;
     if (mc.debug_mode) {
         mc.debug_log_path = config_.log_dir + "/debug_batch.log";
@@ -164,6 +200,9 @@ TrainingLoopT<Traits>::TrainingLoopT(const TrainingConfig& config,
     solver_config_.placement_temperature = temperature_;
     solver_config_.hold_temperature      = temperature_;
     solver_config_.exploration_enabled   = (temperature_ > 0.0);
+    solver_config_.record_chance_control = (config_.td_mode == TDMode::kMCControl);
+    solver_config_.counterfactual_start_probability = config_.counterfactual_start_probability;
+    solver_config_.counterfactual_max_value_gap = config_.counterfactual_max_value_gap;
     solver_config_.debug_mode            = config_.debug_mode;
     solver_config_.heuristic_weight      = heuristic_weight_;
     solver_config_.heuristic_version     = config_.heuristic_version;
@@ -175,6 +214,7 @@ TrainingLoopT<Traits>::TrainingLoopT(const TrainingConfig& config,
     solver_config_.debug_log_path        = config_.log_dir + "/debug_game_0.log";
 
     config_.self_play.debug_mode = config_.debug_mode;
+    config_.self_play.seed = config_.seed;
     if (config_.debug_mode) {
         config_.self_play.debug_log_path = config_.log_dir + "/debug_coordinator.log";
     }
@@ -227,6 +267,9 @@ TrainingMetrics TrainingLoopT<Traits>::metrics() const {
 
 template <typename Traits>
 void TrainingLoopT<Traits>::run(int num_steps) {
+    if (config_.td_mode == TDMode::kMCControl &&
+        (temperature_ != 0.0 || epsilon_ != 0.0 || heuristic_weight_ != 0.0))
+        throw std::invalid_argument("mc_control cannot resume an exploratory or heuristic policy");
     std::filesystem::create_directories(config_.checkpoint_dir);
     if (!config_.log_dir.empty()) {
         std::filesystem::create_directories(config_.log_dir);
@@ -274,10 +317,15 @@ void TrainingLoopT<Traits>::run(int num_steps) {
             for (int i = 0; i < steps_to_do; ++i) {
                 auto t_train_start = std::chrono::steady_clock::now();
                 do_training_step();
+                if (config_.ema_decay > 0.0) trainer_->update_ema(config_.ema_decay);
                 auto t_train_end = std::chrono::steady_clock::now();
                 total_train_ms += std::chrono::duration<double, std::milli>(t_train_end - t_train_start).count();
 
                 maybe_swap_model();
+                if (config_.opponent_refresh_interval > 0 &&
+                    training_step_ % config_.opponent_refresh_interval == 0) {
+                    refresh_opponent_model();
+                }
                 maybe_checkpoint();
                 maybe_evaluate();
                 if (training_step_ >= num_steps || stop_flag_.load(std::memory_order_relaxed)) {
@@ -311,6 +359,14 @@ void TrainingLoopT<Traits>::run(int num_steps) {
 template <typename Traits>
 int TrainingLoopT<Traits>::collect_completed_games() {
     int n = orchestrator_->collect_completed(collect_buf_, kMaxCollectBatch);
+    std::ofstream counterfactual_log;
+    if (n > 0 && config_.counterfactual_start_probability > 0) {
+        const std::string path = config_.log_dir + "/counterfactual_collection.csv";
+        const bool header = !std::filesystem::exists(path) || std::filesystem::file_size(path) == 0;
+        counterfactual_log.open(path, std::ios::app);
+        if (!counterfactual_log) throw std::runtime_error("cannot open counterfactual collection log");
+        if (header) counterfactual_log << "game,training_step,intervened,first_step,trajectory_steps,learner_rows,extra_root_rows,excluded_player\n";
+    }
     const bool past_opp_enabled = orchestrator_->has_opponent_inference()
                                   && opponent_ready_
                                   && config_.past_opponent_probability > 0.0;
@@ -328,8 +384,21 @@ int TrainingLoopT<Traits>::collect_completed_games() {
                                                      config_.duel_margin_maximization_scale,
                                                      config_.use_pbrs,
                                                      samples.data(), traj_len,
-                                                     exclude);
+                                                     exclude, config_.model.auxiliary_duel_weight > 0);
             buffer_->add_batch(samples.data(), ns);
+            if (g->counterfactual_applied) {
+                if (ns <= 0 || (exclude >= 0 && Traits::are_teammates(
+                        g->trajectory[g->first_training_step].player, exclude)))
+                    throw std::runtime_error("counterfactual root was excluded from learner samples");
+                for (int copy = 1; copy < config_.counterfactual_root_copies; ++copy)
+                    buffer_->add_batch(samples.data(), 1);
+            }
+            if (counterfactual_log.is_open()) {
+                counterfactual_log << games_played_ << ',' << training_step_ << ',' << g->counterfactual_applied
+                    << ',' << g->first_training_step << ',' << traj_len << ',' << ns << ','
+                    << (g->counterfactual_applied ? config_.counterfactual_root_copies-1 : 0) << ',' << exclude << '\n';
+                if (!counterfactual_log) throw std::runtime_error("counterfactual collection log write failed");
+            }
         }
 
         ++games_played_;
@@ -351,6 +420,9 @@ int TrainingLoopT<Traits>::collect_completed_games() {
 
         uint64_t new_seed = (static_cast<uint64_t>(games_played_) * 6364136223846793005ULL)
                             ^ (static_cast<uint64_t>(training_step_) * 1442695040888963407ULL);
+        if (config_.seed)
+            new_seed = training_random::derive(*config_.seed,training_random::Stream::Game,
+                static_cast<uint64_t>(config_.self_play.num_games) + static_cast<uint64_t>(games_played_) - 1);
         orchestrator_->recycle_game(g, new_seed, use_past, past_player);
     }
     return n;
@@ -372,9 +444,14 @@ void TrainingLoopT<Traits>::do_training_step() {
         train_targets_.resize(static_cast<size_t>(config_.train_batch_size));
     }
 
+    float* auxiliary_targets = nullptr;
+    if (config_.model.auxiliary_duel_weight > 0) {
+        train_auxiliary_targets_.resize(static_cast<size_t>(config_.train_batch_size)*6);
+        auxiliary_targets = train_auxiliary_targets_.data();
+    }
     auto t1 = std::chrono::steady_clock::now();
     int n = buffer_->sample_batch_arrays(train_states_.data(), train_targets_.data(),
-                                         config_.train_batch_size, sample_rng_);
+                                         config_.train_batch_size, sample_rng_, auxiliary_targets);
     auto t2 = std::chrono::steady_clock::now();
 
     if (n <= 0) return;
@@ -388,7 +465,7 @@ void TrainingLoopT<Traits>::do_training_step() {
     // CPU-side sampling overlaps with it. Only update last_loss_ when we
     // actually receive a finite value.
     double prev_loss = trainer_->train_step(
-        train_states_.data(), train_targets_.data(), n);
+        train_states_.data(), train_targets_.data(), n, auxiliary_targets);
     if (std::isfinite(prev_loss)) {
         last_loss_ = prev_loss;
     }
@@ -454,7 +531,9 @@ template <typename Traits>
 void TrainingLoopT<Traits>::maybe_swap_model() {
     if (training_step_ % config_.model_swap_interval != 0) return;
 
-    auto new_model = trainer_->clone_for_inference(infer_device_);
+    auto new_model = (config_.ema_decay > 0.0 && trainer_->has_ema())
+        ? trainer_->clone_ema_for_inference(infer_device_)
+        : trainer_->clone_for_inference(infer_device_);
     new_model->eval();
     inference_->swap_model(new_model);
 }
@@ -471,6 +550,12 @@ void TrainingLoopT<Traits>::maybe_checkpoint() {
                        + std::to_string(training_step_);
 
     trainer_->save_checkpoint(stem, training_step_, temperature_, epsilon_);
+    if (config_.ema_decay > 0.0 && trainer_->has_ema()) {
+        const std::string ema_dir = config_.checkpoint_dir + "/ema";
+        std::filesystem::create_directories(ema_dir);
+        trainer_->save_ema_checkpoint(ema_dir + "/checkpoint_step_" + std::to_string(training_step_),
+                                      training_step_, temperature_, epsilon_);
+    }
     buffer_->save(stem + ".buffer");
     prune_old_checkpoints(config_.checkpoint_dir, config_.max_checkpoints);
 
@@ -487,7 +572,21 @@ template <typename Traits>
 void TrainingLoopT<Traits>::refresh_opponent_model() {
     if (!opponent_inference_ || !opponent_loader_) return;
 
-    auto stems = list_checkpoint_stems(config_.checkpoint_dir);
+    if (!config_.fixed_opponent_checkpoint.empty()) {
+        if (opponent_ready_) return;
+        // A fixed-opponent experiment must fail visibly on a bad checkpoint,
+        // rather than silently collecting self-play after a load failure.
+        opponent_loader_->load_weights(config_.fixed_opponent_checkpoint);
+        auto fixed=opponent_loader_->clone_for_inference(infer_device_);
+        fixed->eval();opponent_inference_->swap_model(fixed);
+        opponent_ready_=true;
+        std::cout << "Loaded fixed opponent weights from: " << config_.fixed_opponent_checkpoint << std::endl;
+        return;
+    }
+
+    auto stems = list_checkpoint_stems(config_.opponent_pool_dir.empty()
+                                           ? config_.checkpoint_dir
+                                           : config_.opponent_pool_dir);
     if (stems.empty()) return;
 
     int idx = opponent_rng_.uniform_int(0, static_cast<int>(stems.size()) - 1);

@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Validate isolated broad paired-data tools after the active strength cycle."""
+import copy
+import json
+import os
+from pathlib import Path
+import random
+import shutil
+import time
+import numpy as np
+import torch
+from evaluate_long_trace_selfplay import read, write_once, digest, verify_files
+from run_margin_outcome_cycle import run_logged, refresh
+
+ROOT=Path(__file__).resolve().parents[1];LOG=Path('logs/exploration_1v1')
+def main():
+    path=LOG/'broad_pairs_validation_plan.json';plan=read(path);verify_files(plan['file_sha256'])
+    write_once(LOG/'broad_pairs_validation_driver.json',dict(pid=os.getpid(),plan_sha256=digest(path)))
+    wait=plan['wait_for']
+    while Path(f"/proc/{wait['pid']}").exists():
+        raw=Path(f"/proc/{wait['pid']}/cmdline").read_bytes()
+        command=[v.decode() for v in raw.split(b'\0') if v]
+        if command!=wait['command']:raise ValueError('wait PID belongs to a different process')
+        refresh();time.sleep(30)
+    completion=read(wait['completion'])
+    if completion['confirmed_improvement']:
+        write_once(LOG/'broad_pairs_validation.skipped.json',dict(reason='V5 independently confirmed an improvement.'))
+        return
+    run_logged(plan['capture_command'],'broad_pairs_validation_capture')
+    report=read(LOG/'broad_pairs_validation_capture.json')
+    assert report['capture_only'] and report['device']=='cuda' and report['verified_reference_games']==32
+    assert digest(LOG/'broad_pairs_validation_capture.json.games.csv')==plan['identity_csv_sha256']
+    roots=read(LOG/'broad_pairs_validation_capture.json.decisions.json')
+    assert len(roots)>=16 and len({r['game_seed'] for r in roots})==len(roots)
+    rng=random.Random(plan['selection_seed']);selected=[]
+    for root in sorted(roots,key=lambda r:r['game_seed']):
+        assert root['selection']=='first_eligible_at_or_after_stratified_turn' and root['changed'] is False
+        native=[a for a in root['alternatives'] if a['request_index']==root['native_request']]
+        others=[a for a in root['alternatives'] if a['request_index']!=root['native_request']]
+        assert len(native)==1 and others
+        selected.append({**root,'alternatives':[native[0],rng.choice(others)]})
+    positions=LOG/'broad_pairs_validation_positions.json';write_once(positions,selected)
+    labels=LOG/'broad_pairs_validation_labels.json'
+    lock=dict(parent=plan['parent'],positions=str(positions),rollouts_per_action=4,seed_start=plan['rollout_seed'],
+        workers=12,device='cuda',cohort=16,max_batch=4096,control_coefficient=1.,
+        file_sha256={str(positions):digest(positions),plan['parent']+'.model':digest(plan['parent']+'.model'),
+                     plan['rollout_binary']:digest(plan['rollout_binary'])})
+    lock_path=LOG/'broad_pairs_validation_labels_lock.json';write_once(lock_path,lock)
+    run_logged([plan['rollout_binary'],'--positions',str(positions),'--parent',plan['parent'],
+        '--rollouts','4','--seed',str(plan['rollout_seed']),'--workers','12','--device','cuda',
+        '--cohort','16','--max-batch','4096','--out',str(labels)],'broad_pairs_validation_labels')
+    run_logged(['python3','tools/audit_broad_pair_rollouts.py',str(labels),'--lock',str(lock_path)],'broad_pairs_validation_labels_audit')
+    data=read(labels)
+    # Synthetic metamorphic fixture: common label shifts must not change a
+    # paired-only loss when each root mean is anchored to the frozen parent.
+    shifted=copy.deepcopy(data)
+    for i,root in enumerate(shifted['results']):
+        for action in root['actions']:action['adjusted_score']+=.25 if i%2 else -.25
+    shifted['synthetic_test_fixture']='Per-root common label shifts; not empirical rollout estimates.'
+    shifted_path=LOG/'broad_pairs_shifted_fixture.json';write_once(shifted_path,shifted)
+    shutil.copyfile(str(labels)+'.afterstates.f32',str(shifted_path)+'.afterstates.f32')
+    outputs=[]
+    for name,source in [('broad_pairs_smoke',labels),('broad_pairs_shifted_smoke',shifted_path)]:
+        out='checkpoints/exploration_1v1/'+name;outputs.append(out)
+        run_logged([plan['trainer_binary'],'--branch-report',str(source),'--anchor-data',plan['anchor_fixture'],
+            '--parent',plan['parent'],'--out',out,'--device','cuda','--steps','2','--roots-per-batch','8',
+            '--anchor-batch','128','--lr','.00001','--seed',str(plan['training_seed']),'--save-steps','1,2'],name)
+        assert read(Path(out)/'training_protocol.json')['root_mean_target']=='frozen_parent'
+        assert read(Path(out)/'complete.json')['complete']
+    torch.set_num_threads(2)
+    def parameters(stem):return dict(torch.jit.load(stem+'.model',map_location='cpu').named_parameters())
+    parent=parameters(plan['parent']);models=[parameters(out+'/checkpoint_step_2') for out in outputs]
+    differences=[];movement=[]
+    for key,value in models[0].items():
+        assert torch.isfinite(value).all() and torch.isfinite(models[1][key]).all()
+        if key.startswith(('hidden_blocks.','output.')):
+            differences.append(float((value-models[1][key]).abs().max()))
+            movement.append(float((value-parent[key]).abs().max()))
+    assert max(differences)<2e-6 and max(movement)>1e-7
+    result=dict(captured_roots=len(roots),paired_roots=len(selected),continuations=data['continuations'],
+        engine_tape_replays=data['source_games_verified'],reference_continuations=data['reference_continuations_verified'],
+        identity_csv_sha256=plan['identity_csv_sha256'],max_parameter_difference_under_common_label_shift=max(differences),
+        max_parameter_update=max(movement),scope='Implementation/identity/metamorphic checks only; no broad-data training or strength result.')
+    verify_files(plan['file_sha256']);write_once(LOG/'broad_pairs_validation_cycle.complete.json',result)
+    refresh();print(json.dumps(result),flush=True)
+if __name__=='__main__':main()

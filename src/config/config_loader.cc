@@ -12,11 +12,13 @@
 #include "self_play/training_data.h"  // TDMode
 
 static TDMode parse_td_mode(const std::string& s) {
+    if (s == "margin_mc") return TDMode::kMarginMC;
     if (s == "mc")        return TDMode::kMC;
+    if (s == "mc_control") return TDMode::kMCControl;
     if (s == "td0")       return TDMode::kTD0;
     if (s == "tdlambda")  return TDMode::kTDLambda;
     throw std::runtime_error("Unknown td_mode value: '" + s +
-                             "' (expected: mc, td0, tdlambda)");
+                             "' (expected: mc, mc_control, margin_mc, td0, tdlambda)");
 }
 
 static TeacherKind parse_teacher_kind(const std::string& s) {
@@ -67,6 +69,7 @@ void load_model_config(const YAML::Node& n, ModelConfig& m) {
     maybe_assign(n, "hidden_layers",      m.hidden_layers);
     maybe_assign(n, "hidden_width",       m.hidden_width);
     maybe_assign(n, "learning_rate",      m.learning_rate);
+    maybe_assign(n, "auxiliary_duel_weight", m.auxiliary_duel_weight);
     maybe_assign(n, "output_activation",  m.output_activation);
     maybe_assign(n, "loss_function",      m.loss_function);
     maybe_assign(n, "architecture",       m.architecture);
@@ -78,7 +81,9 @@ void load_model_config(const YAML::Node& n, ModelConfig& m) {
     }
 }
 
-void load_training_config(const YAML::Node& n, TrainingConfig& tc) {
+void load_training_config(const YAML::Node& n, TrainingConfig& tc, bool overlay = false) {
+    const int previous_variant = tc.model.game_variant;
+    if (n["seed"] && !n["seed"].IsNull()) tc.seed = n["seed"].as<uint64_t>();
     maybe_assign(n, "replay_capacity",     tc.replay_capacity);
     maybe_assign(n, "min_buffer_size",     tc.min_buffer_size);
     maybe_assign(n, "train_batch_size",    tc.train_batch_size);
@@ -111,6 +116,13 @@ void load_training_config(const YAML::Node& n, TrainingConfig& tc) {
     maybe_assign(n, "pbrs_upper_reward", tc.pbrs_upper_reward);
     maybe_assign(n, "pbrs_clean_reward", tc.pbrs_clean_reward);
     maybe_assign(n, "past_opponent_probability", tc.past_opponent_probability);
+    maybe_assign(n, "fixed_opponent_checkpoint", tc.fixed_opponent_checkpoint);
+    maybe_assign(n, "opponent_pool_dir", tc.opponent_pool_dir);
+    maybe_assign(n, "opponent_refresh_interval", tc.opponent_refresh_interval);
+    maybe_assign(n, "ema_decay", tc.ema_decay);
+    maybe_assign(n, "counterfactual_start_probability", tc.counterfactual_start_probability);
+    maybe_assign(n, "counterfactual_max_value_gap", tc.counterfactual_max_value_gap);
+    maybe_assign(n, "counterfactual_root_copies", tc.counterfactual_root_copies);
     maybe_assign(n, "logs_on_start",     tc.logs_on_start);
     maybe_assign(n, "yams_first_roll_bonus", tc.yams_first_roll_bonus);
     if (n["td_mode"])   tc.td_mode = parse_td_mode(n["td_mode"].as<std::string>());
@@ -121,7 +133,8 @@ void load_training_config(const YAML::Node& n, TrainingConfig& tc) {
     }
     // Fresh training runs default to the latest tensor layout; the model block's
     // `tensor_version:` (loaded next) overrides this if pinned.
-    tc.model.tensor_version = kTensorVersionLatest;
+    if (!overlay || tc.model.game_variant != previous_variant)
+        tc.model.tensor_version = latest_tensor_version_for_game(tc.model.game_variant);
     if (n["self_play"]) load_self_play_config(n["self_play"], tc.self_play);
     if (n["model"])     load_model_config(n["model"], tc.model);
     // input_size is fully determined by (game_variant, tensor_version) — derive
@@ -134,7 +147,8 @@ void load_training_config(const YAML::Node& n, TrainingConfig& tc) {
 // Distil YAML loader. Mirrors load_training_config for the shared fields and
 // adds teacher selection, replay-buffer and convergence knobs.
 // ---------------------------------------------------------------------------
-void load_distil_config(const YAML::Node& n, DistilConfig& dc) {
+void load_distil_config(const YAML::Node& n, DistilConfig& dc, bool overlay = false) {
+    const int previous_variant = dc.student_model.game_variant;
     if (n["teacher_kind"])
         dc.teacher_kind = parse_teacher_kind(n["teacher_kind"].as<std::string>());
     maybe_assign(n, "teacher_heuristic_version", dc.teacher_heuristic_version);
@@ -177,7 +191,8 @@ void load_distil_config(const YAML::Node& n, DistilConfig& dc) {
     // gains Group G). A `tensor_version:` in the student block can pin it lower
     // (e.g. to distil into a same-version student). The teacher's version comes
     // from its own checkpoint and may be older — see distil_loop / validator.
-    dc.student_model.tensor_version = kTensorVersionLatest;
+    if (!overlay || dc.student_model.game_variant != previous_variant)
+        dc.student_model.tensor_version = latest_tensor_version_for_game(dc.student_model.game_variant);
     if (n["self_play"]) load_self_play_config(n["self_play"], dc.self_play);
     if (n["student"])   load_model_config(n["student"], dc.student_model);
 
@@ -222,7 +237,10 @@ void apply_cli_overrides(AppConfig& config, int argc, char* argv[]) {
         else if (arg == "--config" && i + 1 < argc) { config.config_path = argv[++i]; }
         else if (arg == "--checkpoint" && i + 1 < argc) config.checkpoint_path = argv[++i];
         else if (arg == "--resume" && i + 1 < argc) config.resume_path = argv[++i];
-        else if (arg == "--seed" && i + 1 < argc) config.seed = std::stoull(argv[++i]);
+        else if (arg == "--seed" && i + 1 < argc) {
+            config.seed = std::stoull(argv[++i]);
+            if (config.mode == "train") config.training.seed = config.seed;
+        }
         else if (arg == "--num_steps" && i + 1 < argc) {
             int v = std::stoi(argv[++i]);
             config.num_steps = v;
@@ -314,6 +332,20 @@ void apply_cli_overrides(AppConfig& config, int argc, char* argv[]) {
     }
 }
 
+static void overlay_config(const std::string& path, AppConfig& cfg, bool overlay = false) {
+    YAML::Node root;
+    try {
+        root = YAML::LoadFile(path);
+    } catch (const YAML::Exception& e) {
+        throw std::runtime_error(std::string("Failed to load config '") +
+                                 path + "': " + e.what());
+    }
+    maybe_assign(root, "num_steps", cfg.num_steps);
+    if (root["mode"]) cfg.mode = root["mode"].as<std::string>();
+    if (root["training"]) load_training_config(root["training"], cfg.training, overlay);
+    if (root["distil"]) load_distil_config(root["distil"], cfg.distil, overlay);
+}
+
 AppConfig load_config(int argc, char* argv[]) {
     AppConfig config = default_config();
 
@@ -338,12 +370,9 @@ AppConfig load_config(int argc, char* argv[]) {
     }
 
     if (!config_file.empty()) {
-        // Overlay user-specified YAML on top of the resumed config. We must
-        // preserve resume_path through the swap so apply_cli_overrides still
-        // sees it (the overlay YAML almost never carries resume_path itself).
-        std::string preserved_resume_path = config.resume_path;
-        config = load_config(config_file);
-        config.resume_path = preserved_resume_path;
+        // Override only explicitly supplied fields, retaining saved settings
+        // and resume_path when the user supplies a partial YAML file.
+        overlay_config(config_file, config, !resume_dir.empty());
     }
 
     // Final layer: CLI overrides take precedence over YAML / saved config.
@@ -352,18 +381,7 @@ AppConfig load_config(int argc, char* argv[]) {
 }
 
 AppConfig load_config(const std::string& path) {
-    YAML::Node root;
-    try {
-        root = YAML::LoadFile(path);
-    } catch (const YAML::Exception& e) {
-        throw std::runtime_error(std::string("Failed to load config '") +
-                                 path + "': " + e.what());
-    }
-
     AppConfig cfg;
-    maybe_assign(root, "num_steps", cfg.num_steps);
-    if (root["mode"]) cfg.mode = root["mode"].as<std::string>();
-    if (root["training"]) load_training_config(root["training"], cfg.training);
-    if (root["distil"])   load_distil_config(root["distil"],     cfg.distil);
+    overlay_config(path, cfg);
     return cfg;
 }

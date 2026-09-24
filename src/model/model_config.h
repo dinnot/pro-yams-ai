@@ -32,6 +32,11 @@ struct ModelConfig {
     bool   debug_mode     = false;  // Print sample tensor health
     std::string debug_log_path = "";
     std::string output_activation = "tanh";    // "tanh" or "sigmoid"
-    std::string loss_function     = "mse";    // "mse" or "bce"
-    std::string architecture      = "mlp"; // "mlp" or "resnet"
+    std::string loss_function     = "mse";    // mse, bce, or experimental margin_ce
+    std::string architecture      = "mlp"; // mlp, resnet, or experimental 1v1 V4 column_residual / margin_distribution
+    // Set internally by the standard loop for mc_control; not an inference
+    // architecture setting. Derived again from td_mode on training resume.
+    bool unclipped_regression_targets = false;
+    // Training-only auxiliary head; inference remains a single win head.
+    double auxiliary_duel_weight = 0.0;
 };

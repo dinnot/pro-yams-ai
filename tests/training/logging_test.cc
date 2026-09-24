@@ -103,6 +103,7 @@ TEST(LoggingTest, PruneOldCheckpoints_RemovesOldest) {
         std::string stem = dir + "/checkpoint_step_" + std::to_string(s);
         touch(stem + ".model");
         touch(stem + ".optimizer");
+        touch(stem + ".auxiliary");
         touch(stem + ".buffer");
     }
 
@@ -110,6 +111,7 @@ TEST(LoggingTest, PruneOldCheckpoints_RemovesOldest) {
 
     // Steps 100, 200: optimizer/buffer pruned, but .model kept permanently.
     for (int s : {100, 200}) {
+        EXPECT_FALSE(std::filesystem::exists(dir + "/checkpoint_step_" + std::to_string(s) + ".auxiliary"));
         EXPECT_TRUE(std::filesystem::exists(
             dir + "/checkpoint_step_" + std::to_string(s) + ".model"))
             << "Step " << s << " .model should be kept";
@@ -122,6 +124,7 @@ TEST(LoggingTest, PruneOldCheckpoints_RemovesOldest) {
     }
     // Steps 300, 400, 500: full checkpoint (model + optimizer + buffer) kept.
     for (int s : {300, 400, 500}) {
+        EXPECT_TRUE(std::filesystem::exists(dir + "/checkpoint_step_" + std::to_string(s) + ".auxiliary"));
         EXPECT_TRUE(std::filesystem::exists(
             dir + "/checkpoint_step_" + std::to_string(s) + ".model"))
             << "Step " << s << " .model should be kept";

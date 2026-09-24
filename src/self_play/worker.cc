@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 
 #include <fstream>
 #include <iomanip>
@@ -11,6 +12,7 @@
 #include <algorithm>
 
 #include "self_play/game_instance.h"
+#include "self_play/counterfactual_start.h"
 #include "heuristic/heuristic_bot.h"
 #include "engine/game_flow.h"
 #include "engine/scoring.h"
@@ -265,6 +267,16 @@ void worker_thread(GameQueueT<Traits>& available,
             }
 
             SolverConfig active_cfg = config;
+            if (config.record_chance_control && is_first_resolve) {
+                if (config.exploration_enabled || config.heuristic_weight != 0.0 ||
+                    config.use_duel_margin_maximization || config.use_pbrs)
+                    throw std::runtime_error("chance controls require a greedy probability policy");
+                // Compute before resolve, even for an observed Lucky Yams.
+                // Its fast resolve path returns a conditional value, which
+                // cannot serve as the expectation of first-roll chance.
+                game->current_turn_start_ev = solver_compute_pre_roll_ev<Traits>(
+                    game->state.board, game->ctx, tables, game->solver_buffers);
+            }
             active_cfg.compute_pre_roll_ev =
                 (is_first_resolve && config.heuristic_weight <= 0.0001f);
 
@@ -278,11 +290,13 @@ void worker_thread(GameQueueT<Traits>& available,
                                                          std::memory_order_relaxed);
             }
 
+            counterfactual_start::maybe_intervene(*game, config, result);
             if (result.is_exploratory) {
                 game->current_turn_is_exploratory = true;
             }
 
-            if (is_first_resolve && config.heuristic_weight <= 0.0001f) {
+            if (is_first_resolve && config.heuristic_weight <= 0.0001f &&
+                !config.record_chance_control) {
                 game->current_turn_start_ev = result.pre_roll_ev;
             }
 
@@ -352,9 +366,13 @@ void worker_thread(GameQueueT<Traits>& available,
                 step.value  = game->current_turn_start_ev;
                 step.player = static_cast<int8_t>(game->state.board.current_player);
                 step.is_exploratory = game->current_turn_is_exploratory;
+                step.chance_control_valid = config.record_chance_control && !step.is_exploratory;
 
                 assert(result.chosen_request_idx >= 0);
                 assert(result.chosen_request_idx < game->solver_buffers.request_count);
+                step.chance_realized_value = step.chance_control_valid
+                    ? game->solver_buffers.evs[result.chosen_request_idx]
+                    : std::numeric_limits<double>::quiet_NaN();
                 auto t_chosen_tensor0 = debug_now(debug_stats);
                 generate_tensor_batch<Traits>(
                     game->state.board, game->ctx, game->state.board.current_player,

@@ -58,7 +58,8 @@ TEST_F(TensorTest, V1LayoutOffsetsSumToV1Size) {
                 + kGroupDSize + kGroupESize + kGroupFSize,
               Yams1v1::kTensorSizeV1);
     // Latest adds Group G.
-    EXPECT_EQ(kTensorSize, Yams1v1::kTensorSizeV1 + Yams1v1::kGroupGSize);
+    EXPECT_EQ(Yams1v1::kTensorSizeV2, Yams1v1::kTensorSizeV1 + Yams1v1::kGroupGSize);
+    EXPECT_EQ(kTensorSize, tensor_size_for_version<Yams1v1>(kTensorVersionLatest));
 }
 
 // ---------------------------------------------------------------------------
