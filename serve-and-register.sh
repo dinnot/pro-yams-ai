@@ -39,6 +39,11 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 AI_DIR="$HOME/pro_yams_ai"
 AI_BIN="$AI_DIR/build/src/ai_server/ai_server"
+# 1v1 serves a V4-tensor model (dense-DP-only features), which needs a server
+# built with -DPRO_YAMS_DP_DUEL_EXPERIMENT=ON. Only this GPU/real-DP instance
+# can run it; best.model (VPS fallback + offline export) stays V1.
+AI_BIN_1V1="$AI_DIR/build-serve-v4/src/ai_server/ai_server"
+CHECKPOINT_1V1="$HOME/pro-yams/models/weights/1v1/best-v4-dense"
 SSH_HOST="ovhvps"
 
 # The pro-yams backend's own listen port on the VPS (nginx proxies :443 to it).
@@ -92,9 +97,15 @@ trap cleanup EXIT INT TERM
 # ---------------------------------------------------------------------------
 # Preflight
 # ---------------------------------------------------------------------------
-if [[ ! -x "$AI_BIN" ]]; then
-  echo "[fleet] ai_server binary not found/executable at: $AI_BIN" >&2
-  echo "[fleet] Build it first (see pro_yams_ai build docs)." >&2
+for bin in "$AI_BIN" "$AI_BIN_1V1"; do
+  if [[ ! -x "$bin" ]]; then
+    echo "[fleet] ai_server binary not found/executable at: $bin" >&2
+    echo "[fleet] Build it first (see pro_yams_ai build docs)." >&2
+    exit 1
+  fi
+done
+if [[ ! -f "$CHECKPOINT_1V1.model" ]]; then
+  echo "[fleet] 1v1 checkpoint not found: $CHECKPOINT_1V1.model" >&2
   exit 1
 fi
 
@@ -156,7 +167,8 @@ sleep 2
 # 1v1 server
 # ---------------------------------------------------------------------------
 echo "[fleet] Starting 1v1 AI server on :$PORT_1V1 (real DP; advertising 127.0.0.1:$RPORT_1V1 as '$INSTANCE_1V1')..."
-"$AI_BIN" --variant 1v1 --port "$PORT_1V1" \
+"$AI_BIN_1V1" --variant 1v1 --port "$PORT_1V1" \
+  --checkpoint "$CHECKPOINT_1V1" \
   --backend-url "$BACKEND_URL" \
   --advertise-addr "127.0.0.1:$RPORT_1V1" \
   --instance-id "$INSTANCE_1V1" &
