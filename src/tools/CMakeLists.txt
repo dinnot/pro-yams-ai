@@ -354,3 +354,11 @@ target_compile_definitions(branch_rollout_broad_1v1 PRIVATE TURN_COUPLED_ROLLOUT
 target_link_libraries(branch_rollout_broad_1v1 PRIVATE model eval solver heuristic engine nlohmann_json::nlohmann_json)
 add_executable(train_midgame_pairs_1v1 train_midgame_pairs_1v1.cc)
 target_link_libraries(train_midgame_pairs_1v1 PRIVATE model solver engine nlohmann_json::nlohmann_json)
+
+# Duplicate-seed paired matches (tools/policy_match_paired.cc), both variants.
+foreach(variant 1v1 2v2)
+    add_executable(policy_match_paired_${variant} ${CMAKE_SOURCE_DIR}/tools/policy_match_paired.cc)
+    target_link_libraries(policy_match_paired_${variant} PRIVATE eval model engine solver nlohmann_json::nlohmann_json ${TORCH_LIBRARIES})
+    target_include_directories(policy_match_paired_${variant} PRIVATE ${CMAKE_SOURCE_DIR}/src)
+endforeach()
+target_compile_definitions(policy_match_paired_2v2 PRIVATE PAIRED_MATCH_2V2)

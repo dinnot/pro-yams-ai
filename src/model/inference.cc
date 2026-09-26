@@ -60,6 +60,11 @@ void InferenceEngine::batch_inference(torch::Tensor input_tensor, int batch_size
         torch::NoGradGuard no_grad;
         bool async_transfer = device_.is_cuda() && input_tensor.is_pinned();
         auto gpu_input  = input_tensor.to(device_, /*non_blocking=*/async_transfer);
+        // Append-only tensor versioning: a model on an older, narrower layout
+        // consumes the leading input_size_ columns of wider rows. Slice after
+        // the (pinned, async) transfer so the CPU side never copies.
+        if (gpu_input.dim() == 2 && gpu_input.size(1) > input_size_)
+            gpu_input = gpu_input.narrow(1, 0, input_size_);
         auto gpu_output = local_model->forward(gpu_input);
         result = gpu_output.to(torch::kCPU).contiguous();
     }

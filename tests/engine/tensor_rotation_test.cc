@@ -259,3 +259,37 @@ TEST_F(TensorRotationTest, GroupG_PoisonFeatures) {
     EXPECT_FLOAT_EQ(out[g_off(0, kColDown, 0)], 0.0f);
     EXPECT_FLOAT_EQ(out[g_off(0, kColDown, 1)], 0.0f);
 }
+
+// 2v2 Group G0 (Fable review 1.3): threats stay opponent-only (the teammate is
+// the same team policy); exposure survives a lower scratch; a poison that has
+// already landed reads 1.0.
+TEST_F(TensorRotationTest, GroupG_2v2UncleanAndRealizedPoison) {
+    auto g_off = [](int ci, int col, int k) {
+        return Yams2v2::kTensorSizeV1 + ((ci * kNumColumns) + col) * 2 + k;
+    };
+    constexpr int kCol = kColFree;
+    std::vector<float> out(Yams2v2::kTensorSize);
+    {
+        // Unclean column: P0 LS=25 with a lower scratch; opponents can reach SS>=25.
+        BoardState2v2 board; GameContext2v2 ctx; RNG rng(1);
+        init_board<Yams2v2>(board, rng); init_context<Yams2v2>(ctx, board);
+        apply_placement<Yams2v2>(0, kCol, kRowLS, 25, board, ctx);
+        apply_placement<Yams2v2>(0, kCol, kRowY, 0, board, ctx);
+        generate_tensor<Yams2v2>(board, ctx, /*player=*/0, tables, out.data());
+        EXPECT_FLOAT_EQ(out[g_off(0, kCol, 0)], 0.5f) << "unclean column still exposed";
+    }
+    {
+        // Only the teammate (P2) could still reach SS >= 25: not a threat.
+        BoardState2v2 board; GameContext2v2 ctx; RNG rng(1);
+        init_board<Yams2v2>(board, rng); init_context<Yams2v2>(ctx, board);
+        apply_placement<Yams2v2>(0, kCol, kRowLS, 25, board, ctx);
+        apply_placement<Yams2v2>(1, kCol, kRowLS, 20, board, ctx);  // blocks P1's SS
+        apply_placement<Yams2v2>(3, kCol, kRowLS, 20, board, ctx);  // blocks P3's SS
+        generate_tensor<Yams2v2>(board, ctx, 0, tables, out.data());
+        EXPECT_FLOAT_EQ(out[g_off(0, kCol, 0)], 0.0f) << "teammate is not a threat";
+        // Teammate nonetheless lands SS=27 >= my LS=25: poison realized -> 1.0.
+        apply_placement<Yams2v2>(2, kCol, kRowSS, 27, board, ctx);
+        generate_tensor<Yams2v2>(board, ctx, 0, tables, out.data());
+        EXPECT_FLOAT_EQ(out[g_off(0, kCol, 0)], 1.0f) << "realized poison";
+    }
+}

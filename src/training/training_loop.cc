@@ -17,6 +17,7 @@
 #include "eval/evaluator.h"
 #include "eval/eval_logging.h"
 #include "self_play/training_data.h"
+#include "training/compact_rows.h"
 #include "training/logging.h"
 
 namespace {
@@ -455,6 +456,12 @@ void TrainingLoopT<Traits>::do_training_step() {
     auto t2 = std::chrono::steady_clock::now();
 
     if (n <= 0) return;
+
+    // Replay rows are kTensorSize wide; train_step reads rows of the model's
+    // input_size. For a model on an older (narrower) layout, compact each row
+    // to its leading input_size columns (append-only prefix). Forward in-place
+    // copy is safe because every destination precedes its source.
+    compact_rows(train_states_.data(), n, kTSize, trainer_->model().config().input_size);
 
     auto t3 = std::chrono::steady_clock::now();
     auto t4 = std::chrono::steady_clock::now();

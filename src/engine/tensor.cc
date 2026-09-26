@@ -4,6 +4,7 @@
 #include "engine/tensor.h"
 
 #include <algorithm>
+#include <type_traits>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -618,12 +619,23 @@ static void write_tensor_from_pc(const BoardStateT<Traits>& board, int player,
             float g0 = 0.0f, g1 = 0.0f;
 
             // G0 — my committed LS is poisonable while my SS is still open.
+            //
+            // 2v2 (Fable review 1.3): the LS points are at risk even in an
+            // already-unclean column, and a poison that has already landed
+            // (golden_max[SS] >= L, my SS can only scratch) reads 1.0. Threats
+            // stay opponent-only: the teammate is played by the same policy for
+            // the team, and the realized flag already shows it the damage its
+            // own high SS would do. 1v1 keeps its original definition
+            // bit-for-bit (trained V2+ 1v1 models consume it).
+            constexpr bool kTeamGame = !std::is_same_v<Traits, Yams1v1>;
             const int ls_p = board.cells[p][col][kRowLS];
             const bool my_ss_open = (board.cells[p][col][kRowSS] == kCellEmpty);
             if (ls_p != kCellEmpty && ls_p > 0 && my_ss_open &&
-                !ctx.lower_has_scratch[p][col]) {
+                (kTeamGame || !ctx.lower_has_scratch[p][col])) {
                 const float window = (30 - std::max(20, ls_p)) / 10.0f;
-                if (window > 0.0f) {
+                if (kTeamGame && ctx.golden_max[col][kRowSS] >= ls_p) {
+                    g0 = 1.0f;  // realized: my SS can no longer go below my LS
+                } else if (window > 0.0f) {
                     for (int q = 0; q < Traits::kNumPlayers; ++q) {
                         if (q == p || Traits::are_teammates(p, q)) continue;
                         if (max_placeable_ss<Traits>(q, col, board, ctx) >= ls_p) {

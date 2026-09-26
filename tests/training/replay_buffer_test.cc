@@ -200,3 +200,16 @@ TEST(ReplayBufferTest, AuxiliaryPayloadStaysAlignedAndRejectsLegacyFormat) {
     std::filesystem::remove(path);
 }
 #endif
+
+#include "training/compact_rows.h"
+
+TEST(CompactRowsTest, KeepsLeadingColumnsOfEveryRow) {
+    const int n = 4, wide = 7, narrow = 5;
+    std::vector<float> rows(n * wide);
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < wide; ++j) rows[i * wide + j] = 100.0f * i + j;
+    compact_rows(rows.data(), n, wide, narrow);
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < narrow; ++j)
+            EXPECT_EQ(rows[i * narrow + j], 100.0f * i + j) << i << "," << j;
+}

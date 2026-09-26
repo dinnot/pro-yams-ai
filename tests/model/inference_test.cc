@@ -172,3 +172,26 @@ TEST(InferenceTest, CloneModel_Independence) {
     EXPECT_FALSE(out_orig.allclose(out_clone, /*rtol=*/1e-3, /*atol=*/1e-3))
         << "Cloned model modification leaked into original";
 }
+
+// ---------------------------------------------------------------------------
+// A model on an older, narrower layout fed full-width rows (the self-play
+// coordinator's storage) must see each row's leading input_size columns.
+// ---------------------------------------------------------------------------
+TEST(InferenceTest, TensorPathNarrowsWideRowsToModelInputSize) {
+    ModelConfig cfg;
+    cfg.hidden_layers = 2;
+    cfg.hidden_width  = 32;
+    cfg.input_size    = 40;
+    auto net = std::make_shared<ProYamsNet>(cfg);
+    initialize_weights(*net);
+    net->eval();
+    InferenceEngine engine(net, cpu_device());
+
+    const int n = 5, wide = 52;
+    auto rows = torch::rand({n, wide});
+    std::vector<double> from_wide(n), from_prefix(n);
+    engine.batch_inference(rows, n, from_wide.data());
+    auto prefix = rows.narrow(1, 0, cfg.input_size).contiguous();
+    engine.batch_inference(prefix.data_ptr<float>(), n, from_prefix.data());
+    for (int i = 0; i < n; ++i) EXPECT_DOUBLE_EQ(from_wide[i], from_prefix[i]) << i;
+}
