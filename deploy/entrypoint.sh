@@ -11,7 +11,8 @@
 #                          PORT / CHECKPOINT / INSTANCE_ID / ADVERTISE_ADDR apply
 #                          to single-variant mode only.
 #   PORT_1V1, PORT_2V2     (both) listen ports            (default 50051, 50052)
-#   CHECKPOINT_1V1         (both) default /app/models/weights/1v1/best
+#   CHECKPOINT_1V1         (both) default /app/models/weights/1v1/best-v6-dense when
+#                          it and the DP variance artifacts are baked, else .../1v1/best
 #   CHECKPOINT_2V2         (both) default /app/models/weights/2v2/best-v3 when baked,
 #                          else /app/models/weights/2v2/best
 #   ADVERTISE_ADDR_1V1/_2V2, INSTANCE_ID_1V1/_2V2  (both) per-variant heartbeat identity
@@ -64,7 +65,11 @@ HEARTBEAT_RETRY_BASE_MS="${HEARTBEAT_RETRY_BASE_MS:-15000}"
 DP_CURVE_CACHE="${DP_CURVE_CACHE:-4096}"
 PORT_1V1="${PORT_1V1:-50051}"
 PORT_2V2="${PORT_2V2:-50052}"
-CHECKPOINT_1V1="${CHECKPOINT_1V1:-/app/models/weights/1v1/best}"
+if [[ -z "${CHECKPOINT_1V1:-}" ]]; then
+    if [[ -f /app/models/weights/1v1/best-v6-dense.model && -f "${DP_DISTILLED_ARTIFACTS}/t5.dpml" ]]; then
+        CHECKPOINT_1V1=/app/models/weights/1v1/best-v6-dense
+    else CHECKPOINT_1V1=/app/models/weights/1v1/best; fi
+fi
 if [[ -z "${CHECKPOINT_2V2:-}" ]]; then
     if [[ -f /app/models/weights/2v2/best-v3.model ]]; then CHECKPOINT_2V2=/app/models/weights/2v2/best-v3
     else CHECKPOINT_2V2=/app/models/weights/2v2/best; fi

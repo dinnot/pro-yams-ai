@@ -39,11 +39,25 @@ if [[ -f "${SRC_WEIGHTS}/2v2/best-v3.model" ]]; then
     cp "${SRC_WEIGHTS}/2v2/best-v3.model" "${ASSETS_DIR}/weights/2v2/best-v3.model"
 fi
 
+# Group P 1v1 model (tensor V6 = 1424 inputs; the image is built with
+# PRO_YAMS_POISON_1V1_EXPERIMENT). Its V3/V4 inputs need the section variances
+# below, so it is only served when those are staged too (entrypoint).
+if [[ -f "${SRC_WEIGHTS}/1v1/best-v6-dense.model" ]]; then
+    cp "${SRC_WEIGHTS}/1v1/best-v6-dense.model" "${ASSETS_DIR}/weights/1v1/best-v6-dense.model"
+fi
+
 # Exactly the 5 files DistilledDpBackend opens (src/solver/dp_tables_distilled.cc);
 # fixtures/logs/report are not needed at runtime.
 for f in t1.dpml t4.dpml mid.q8 low.q8 patches.bin; do
     cp "${SRC_DPFEAT}/${f}" "${ASSETS_DIR}/dp-features/${f}"
 done
+# Optional variance artifacts (all three or none; DistilledDpBackend loads
+# them when t5.dpml is present) for the 1v1 V6 model's risk/duel inputs.
+if [[ -f "${SRC_DPFEAT}/t5.dpml" ]]; then
+    for f in t5.dpml t5_patches.bin var.q8; do
+        cp "${SRC_DPFEAT}/${f}" "${ASSETS_DIR}/dp-features/${f}"
+    done
+fi
 
 echo "Staged:"
 find "${ASSETS_DIR}" -type f -printf '  %p (%s bytes)\n'

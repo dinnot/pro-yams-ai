@@ -114,6 +114,17 @@ ssh ovhvps 'cd /home/debian/yams-ai && docker compose up -d --remove-orphans'
 
 Rollback of the layout: restore `docker-compose.yml.two-services` and `up -d --remove-orphans`.
 
+### 3.4c 1v1 V6 (Group P) on the VPS (2026-09-28)
+
+The image is built with `-DPRO_YAMS_POISON_1V1_EXPERIMENT=ON` (1v1 tensor V6,
+1424 inputs). `stage-assets.sh` also bakes `1v1/best-v6-dense.model` and the
+DP variance artifacts (`t5.dpml`, `t5_patches.bin`, `var.q8`); the entrypoint
+serves V6 for 1v1 whenever both are present, else falls back to `1v1/best`.
+Older narrower checkpoints still load (prefix slicing). Measured: same decisions
+as a native V6 distilled server (0/2,110 differ), 98.5% agreement with real DP,
+49.3% H2H vs real DP over 1000 games; container ~140-210 MiB.
+Rollback to the pre-V6 image: `yams-ai:prev-20260928-v1`.
+
 ### 3.5 Rollback
 
 ```bash

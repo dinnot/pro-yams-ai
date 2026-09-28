@@ -93,6 +93,7 @@ RUN cmake -B build-cpu -S . \
         -DCMAKE_BUILD_TYPE=Release \
         -DENABLE_CUDA_LANG=OFF \
         -DDEPLOY_PORTABLE=ON \
+        -DPRO_YAMS_POISON_1V1_EXPERIMENT=ON \
         -DBUILD_TESTS=OFF \
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
         -DCMAKE_PREFIX_PATH=/opt/libtorch-cpu \
