@@ -1,0 +1,20 @@
+GroupP-soup-90-210	nn	checkpoints/exploration_2v2/soups/gp_90_210
+GroupP-soup-150-210	nn	checkpoints/exploration_2v2/soups/gp_150_210
+GroupP-soup-60-150	nn	checkpoints/exploration_2v2/soups/gp_60_150
+GroupP-150k	nn	checkpoints/exploration_2v2/groupp/checkpoint_step_150000
+Soup-120-315 (prev best)	nn	checkpoints/exploration_2v2/soups/soup_120_315
+Soup-20-120	nn	checkpoints/exploration_2v2/soups/soup_20_120
+Soup-20-315	nn	checkpoints/exploration_2v2/soups/soup_20_315
+LongTDfix-30k	nn	checkpoints/exploration_2v2/long_tdfix/checkpoint_step_30000
+GroupP-30k	nn	checkpoints/exploration_2v2/groupp/checkpoint_step_30000
+soup5 (Aug best)	nn	checkpoints/endgame_2v2/soup/soup5
+Endgame-v4-backup-121k	nn	checkpoints/endgame_2v2/v4_backup_121k/shell_311
+SP3-450k	nn	checkpoints/2v2/mlp-512/selfplay3/checkpoint_step_450000
+SP3-300k	nn	checkpoints/2v2/mlp-512/selfplay3/checkpoint_step_300000
+SP2-100k	nn	checkpoints/2v2/mlp-512/selfplay2/checkpoint_step_100000
+Distil-v16-mse-170k	nn	checkpoints/distil_v16_mse_2v2/checkpoint_step_170000
+Distil-v14-mse-v2-200k	nn	checkpoints/distil_v14_mse_2v2_v2/checkpoint_step_200000
+Heuristic-V1	heuristic	1
+Heuristic-V2	heuristic	2
+Heuristic-V3	heuristic	3
+Heuristic-V17	heuristic	17

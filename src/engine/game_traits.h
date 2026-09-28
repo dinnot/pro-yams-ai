@@ -48,7 +48,19 @@ struct Yams1v1 {
     static constexpr int kTensorSizeV3 = kTensorSizeV2 + 198;
     static constexpr int kTensorSizeV4 = kTensorSizeV3 + 132;
     static constexpr int kTensorSizeV5 = kTensorSizeV4 + 16;
-#ifdef PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT
+#if defined(PRO_YAMS_POISON_1V1_EXPERIMENT) && defined(PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT)
+#error "1v1 V6 (Group P) extends V4; it cannot be combined with V5 turn flexibility"
+#endif
+#ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
+    // 1v1 V6 = V4 + Group P (SS/LS poison risk, per-player × col × 7).
+    static constexpr int kGroupPSize   = 7 * kNumPlayers * 6;          // 84
+    static constexpr int kTensorSizeV6 = kTensorSizeV4 + kGroupPSize;  // 1424
+#else
+    static constexpr int kGroupPSize   = 0;
+#endif
+#ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
+    static constexpr int kTensorSize   = kTensorSizeV6;
+#elif defined(PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT)
     static constexpr int kTensorSize = kTensorSizeV5;
 #elif defined(PRO_YAMS_DP_DUEL_EXPERIMENT)
     static constexpr int kTensorSize   = kTensorSizeV4;
@@ -90,7 +102,11 @@ struct Yams2v2 {
     // Group G (V2): SS/LS interlock / poison-risk, per-player × col × 2.
     static constexpr int kGroupGSize   = 2 * kNumPlayers * 6;          // 48
     static constexpr int kTensorSizeV2 = kTensorSizeV1 + kGroupGSize;  // 2174
-    static constexpr int kTensorSize   = kTensorSizeV2;                // latest
+    // Group P (V3): SS/LS poison risk with probability, reach and stakes,
+    // per-player × col × 7 (tensor.cc).
+    static constexpr int kGroupPSize   = 7 * kNumPlayers * 6;          // 168
+    static constexpr int kTensorSizeV3 = kTensorSizeV2 + kGroupPSize;  // 2342
+    static constexpr int kTensorSize   = kTensorSizeV3;                // latest
     static constexpr int kNumPairings = 4;
 
     // Canonical view (relative to active player): canonical[0]=Active,
@@ -130,10 +146,13 @@ static_assert(!Yams2v2::are_teammates(0, 1) && !Yams2v2::are_teammates(0, 3) &&
 // ---------------------------------------------------------------------------
 constexpr int kTensorVersionV1     = 1;   // original 986/2126 layout
 constexpr int kTensorVersionV2     = 2;   // + Group G (SS/LS interlock features)
-constexpr int kTensorVersionV3     = 3;   // experimental 1v1 DP risk features
+constexpr int kTensorVersionV3     = 3;   // 1v1: experimental DP risk features; 2v2: Group P poison risk
 constexpr int kTensorVersionV4     = 4;   // experimental 1v1 integrated duel moments
 constexpr int kTensorVersionV5 = 5;  // exact one-turn high-score flexibility
-#ifdef PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT
+constexpr int kTensorVersionV6 = 6;  // 1v1: V4 + Group P poison risk (no V5)
+#ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
+constexpr int kTensorVersionLatest = kTensorVersionV6;
+#elif defined(PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT)
 constexpr int kTensorVersionLatest = kTensorVersionV5;
 #elif defined(PRO_YAMS_DP_DUEL_EXPERIMENT)
 constexpr int kTensorVersionLatest = kTensorVersionV4;
@@ -144,7 +163,7 @@ constexpr int kTensorVersionLatest = kTensorVersionV2;
 #endif
 
 constexpr int latest_tensor_version_for_game(int game_variant) {
-    return game_variant == 2 ? kTensorVersionV2 : kTensorVersionLatest;
+    return game_variant == 2 ? kTensorVersionV3 : kTensorVersionLatest;
 }
 
 /// Number of leading columns occupied by `version`'s layout for this variant.

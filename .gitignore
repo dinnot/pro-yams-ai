@@ -57,3 +57,7 @@ build-frozen-residual-v2/
 /build-boundary-residual-v1/
 build-long-v4/
 build-serve-v4/
+build-poison-1v1/
+
+# Raw per-game tournament archives (kept on disk, too large for git)
+reports/**/*.games.csv.gz

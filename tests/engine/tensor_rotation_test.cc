@@ -189,7 +189,10 @@ TEST(TensorTraits, Yams1v1_TensorSizes) {
     EXPECT_EQ(Yams1v1::kTensorSizeV1, 986);
     EXPECT_EQ(Yams1v1::kGroupGSize, 24);          // 2 * 2 players * 6 cols
     EXPECT_EQ(Yams1v1::kTensorSizeV2, 986 + 24);
-#ifdef PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT
+#ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
+    EXPECT_EQ(Yams1v1::kTensorSize, 1424);        // V4 1340 + Group P 84
+    EXPECT_EQ(tensor_size_for_version<Yams1v1>(4), 1340);
+#elif defined(PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT)
     EXPECT_EQ(Yams1v1::kTensorSize, 1356);
 #elif defined(PRO_YAMS_DP_DUEL_EXPERIMENT)
     EXPECT_EQ(Yams1v1::kTensorSize, 1340);
@@ -209,10 +212,14 @@ TEST(TensorTraits, Yams2v2_TensorSizes) {
     // V1: 624 (A) + 48 (B.1) + 336 (B.2) + 312 (C) + 14 (D) + 432 (E) + 360 (F)
     EXPECT_EQ(Yams2v2::kTensorSizeV1, 2126);
     EXPECT_EQ(Yams2v2::kGroupGSize, 48);          // 2 * 4 players * 6 cols
-    EXPECT_EQ(Yams2v2::kTensorSize, 2126 + 48);   // latest = 2174
+    EXPECT_EQ(Yams2v2::kTensorSizeV2, 2126 + 48); // + Group G = 2174
+    EXPECT_EQ(Yams2v2::kGroupPSize, 168);         // 7 * 4 players * 6 cols
+    EXPECT_EQ(Yams2v2::kTensorSize, 2174 + 168);  // latest (V3, + Group P) = 2342
     EXPECT_EQ(Yams2v2::kNumPairings, 4);
     EXPECT_EQ(tensor_size_for_version<Yams2v2>(kTensorVersionV1), 2126);
-    EXPECT_EQ(tensor_size_for_version<Yams2v2>(kTensorVersionLatest), 2174);
+    EXPECT_EQ(tensor_size_for_version<Yams2v2>(kTensorVersionV2), 2174);
+    EXPECT_EQ(tensor_size_for_version<Yams2v2>(kTensorVersionV3), 2342);
+    EXPECT_EQ(latest_tensor_version_for_game(2), kTensorVersionV3);
 }
 
 // Group G (V2) SS/LS interlock poison features. Built on an otherwise-empty
@@ -293,3 +300,71 @@ TEST_F(TensorRotationTest, GroupG_2v2UncleanAndRealizedPoison) {
         EXPECT_FLOAT_EQ(out[g_off(0, kCol, 0)], 1.0f) << "realized poison";
     }
 }
+
+// Group P (2v2 V3): poison risk with one-turn probability, reach and stakes.
+TEST_F(TensorRotationTest, GroupP_PoisonRiskFeatures) {
+    auto p_off = [](int ci, int col, int k) {
+        return Yams2v2::kTensorSizeV2 + ((ci * kNumColumns) + col) * 7 + k;
+    };
+    const auto& probs = tables.prob_tables;
+    std::vector<float> out(Yams2v2::kTensorSize);
+    {
+        // P0 commits LS=25 in Down (SS open); opponents P1/P3 have empty sheets.
+        BoardState2v2 board; GameContext2v2 ctx; RNG rng(1);
+        init_board<Yams2v2>(board, rng); init_context<Yams2v2>(ctx, board);
+        apply_placement<Yams2v2>(0, kColDown, kRowLS, 25, board, ctx);
+        generate_tensor<Yams2v2>(board, ctx, /*player=*/0, tables, out.data());
+        const float p25 = static_cast<float>(probs.prob_3rolls[kRowSS][25]);
+        const float coef = board.coefficients[kColDown] / 18.0f;
+        // Defensive, P0 (ci0): two capable opponents, 6 empty rows above SS.
+        EXPECT_NEAR(out[p_off(0, kColDown, 0)], 1 - (1 - p25) * (1 - p25), 1e-6);
+        EXPECT_FLOAT_EQ(out[p_off(0, kColDown, 1)], 1.0f / 7.0f);
+        EXPECT_FLOAT_EQ(out[p_off(0, kColDown, 2)], 25 / 30.0f * coef);
+        EXPECT_FLOAT_EQ(out[p_off(0, kColDown, 3)], coef);
+        EXPECT_FLOAT_EQ(out[p_off(0, kColDown, 4)], 0.0f);   // nothing to poison
+        // Offensive, P1 (ci1): can push its SS over P0's LS=25.
+        EXPECT_FLOAT_EQ(out[p_off(1, kColDown, 4)], p25);
+        EXPECT_FLOAT_EQ(out[p_off(1, kColDown, 5)], 1.0f / 7.0f);
+        EXPECT_FLOAT_EQ(out[p_off(1, kColDown, 6)], 25 / 30.0f * coef);
+        // Teammate P2 (ci2) gets no offensive signal on its own teammate.
+        EXPECT_FLOAT_EQ(out[p_off(2, kColDown, 4)], 0.0f);
+    }
+    {
+        // Free column: reach is immediate. Turbo uses the 2-roll table.
+        BoardState2v2 board; GameContext2v2 ctx; RNG rng(1);
+        init_board<Yams2v2>(board, rng); init_context<Yams2v2>(ctx, board);
+        apply_placement<Yams2v2>(0, kColFree, kRowLS, 27, board, ctx);
+        apply_placement<Yams2v2>(0, kColTurbo, kRowLS, 27, board, ctx);
+        generate_tensor<Yams2v2>(board, ctx, 0, tables, out.data());
+        EXPECT_FLOAT_EQ(out[p_off(0, kColFree, 1)], 1.0f);
+        const float t27 = static_cast<float>(probs.prob_2rolls[kRowSS][27]);
+        EXPECT_NEAR(out[p_off(0, kColTurbo, 0)], 1 - (1 - t27) * (1 - t27), 1e-6);
+        // Realized: an opponent lands SS=28 >= 27 in Free -> chance and reach 1.
+        apply_placement<Yams2v2>(1, kColFree, kRowSS, 28, board, ctx);
+        generate_tensor<Yams2v2>(board, ctx, 0, tables, out.data());
+        EXPECT_FLOAT_EQ(out[p_off(0, kColFree, 0)], 1.0f);
+        EXPECT_FLOAT_EQ(out[p_off(0, kColFree, 1)], 1.0f);
+    }
+}
+
+#ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
+// 1v1 V6: Group P is appended after V4 (V1..V4 offsets unchanged); one opponent.
+TEST_F(TensorRotationTest, GroupP_1v1AppendedAfterV4) {
+    EXPECT_EQ(Yams1v1::kTensorSize, Yams1v1::kTensorSizeV4 + 84);
+    EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionV4), Yams1v1::kTensorSizeV4);
+    auto p_off = [](int ci, int col, int k) {
+        return Yams1v1::kTensorSizeV4 + ((ci * kNumColumns) + col) * 7 + k;
+    };
+    BoardStateT<Yams1v1> board; GameContextT<Yams1v1> ctx; RNG rng(1);
+    init_board<Yams1v1>(board, rng); init_context<Yams1v1>(ctx, board);
+    apply_placement<Yams1v1>(0, kColDown, kRowLS, 25, board, ctx);
+    std::vector<float> out(Yams1v1::kTensorSize);
+    generate_tensor<Yams1v1>(board, ctx, /*player=*/0, tables, out.data());
+    const float p25 = static_cast<float>(tables.prob_tables.prob_3rolls[kRowSS][25]);
+    const float coef = board.coefficients[kColDown] / 18.0f;
+    EXPECT_FLOAT_EQ(out[p_off(0, kColDown, 0)], p25);          // single opponent
+    EXPECT_FLOAT_EQ(out[p_off(0, kColDown, 1)], 1.0f / 7.0f);
+    EXPECT_FLOAT_EQ(out[p_off(0, kColDown, 2)], 25 / 30.0f * coef);
+    EXPECT_FLOAT_EQ(out[p_off(1, kColDown, 4)], p25);          // opponent can poison
+}
+#endif

@@ -177,6 +177,39 @@ static int max_placeable_ss(int q, int col, const BoardStateT<Traits>& board,
     return 29;                           // LS >= 30 → SS up to 29
 }
 
+// Cells player q must still fill in this column before its SS cell becomes a
+// legal placement under the column's fill order (0 = placeable now). Used by
+// Group P reach features; assumes SS is still empty.
+template <typename Traits>
+static int ss_cells_before_legal(int q, int col, const BoardStateT<Traits>& board) {
+    const auto& cells = board.cells[q][col];
+    switch (col) {
+    case kColFree:
+    case kColTurbo:
+        return 0;
+    case kColDown: {             // top-to-bottom: every row above SS first
+        int n = 0;
+        for (int r = 0; r < kRowSS; ++r) n += cells[r] == kCellEmpty;
+        return n;
+    }
+    case kColUp: {               // bottom-to-top: every row below SS first
+        int n = 0;
+        for (int r = kRowSS + 1; r < kNumRows; ++r) n += cells[r] == kCellEmpty;
+        return n;
+    }
+    default: {                   // Mid / UpDown: grow from filled cells (wraps)
+        int best = -1;
+        for (int r = 0; r < kNumRows; ++r) {
+            if (cells[r] == kCellEmpty) continue;
+            const int d = std::abs(r - kRowSS);
+            const int ring = std::min(d, kNumRows - d);
+            if (best < 0 || ring < best) best = ring;
+        }
+        return best <= 0 ? 0 : best - 1;   // nothing filled yet: SS is a legal opener
+    }
+    }
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -404,10 +437,75 @@ static DuelPCData compute_duel_pc(const PCData& a, const PCData& b, int coeffici
 }
 #endif
 
+// Group P — see the layout comment at the call site in write_tensor_from_pc.
+template <typename Traits>
+static void write_group_p(const BoardStateT<Traits>& board, const GameContextT<Traits>& ctx,
+                          const int canonical[Traits::kNumPlayers],
+                          const ProbabilityTables& probs, float* out, int& idx) {
+    auto one_turn_p = [&](int col, int threshold) -> float {
+        threshold = std::clamp(threshold, 0, 100);
+        return static_cast<float>(col == kColTurbo ? probs.prob_2rolls[kRowSS][threshold]
+                                                   : probs.prob_3rolls[kRowSS][threshold]);
+    };
+    auto reach = [&](int q, int col) {
+        return 1.0f / (1.0f + ss_cells_before_legal<Traits>(q, col, board));
+    };
+    for (int ci = 0; ci < Traits::kNumPlayers; ++ci) {
+        const int p = canonical[ci];
+        for (int col = 0; col < kNumColumns; ++col) {
+            float f[7] = {0, 0, 0, 0, 0, 0, 0};
+            const float coef = board.coefficients[col] / 18.0f;
+
+            const int ls_p = board.cells[p][col][kRowLS];
+            if (ls_p != kCellEmpty && ls_p > 0 &&
+                board.cells[p][col][kRowSS] == kCellEmpty) {
+                if (ctx.golden_max[col][kRowSS] >= ls_p) {
+                    f[0] = 1.0f; f[1] = 1.0f;
+                } else {
+                    const float pl = one_turn_p(col, ls_p);
+                    float miss = 1.0f, best_reach = 0.0f;
+                    for (int q = 0; q < Traits::kNumPlayers; ++q) {
+                        if (q == p || Traits::are_teammates(p, q)) continue;
+                        if (max_placeable_ss<Traits>(q, col, board, ctx) < ls_p) continue;
+                        miss *= 1.0f - pl;
+                        best_reach = std::max(best_reach, reach(q, col));
+                    }
+                    f[0] = 1.0f - miss;
+                    f[1] = best_reach;
+                }
+                if (f[0] > 0.0f) {
+                    f[2] = (ls_p / 30.0f) * coef;
+                    f[3] = ctx.lower_has_scratch[p][col] ? 0.0f : coef;
+                }
+            }
+
+            const int my_max_ss = max_placeable_ss<Traits>(p, col, board, ctx);
+            if (my_max_ss > 0) {
+                float best = 0.0f;
+                for (int q = 0; q < Traits::kNumPlayers; ++q) {
+                    if (q == p || Traits::are_teammates(p, q)) continue;
+                    const int ls_q = board.cells[q][col][kRowLS];
+                    if (ls_q == kCellEmpty || ls_q <= 0 || my_max_ss < ls_q) continue;
+                    if (board.cells[q][col][kRowSS] != kCellEmpty) continue;
+                    if (ctx.golden_max[col][kRowSS] >= ls_q) continue;  // already doomed
+                    const float chance = one_turn_p(col, ls_q);
+                    const float stake = (ls_q / 30.0f) * coef;
+                    if (chance * stake > best) {
+                        best = chance * stake;
+                        f[4] = chance; f[5] = reach(p, col); f[6] = stake;
+                    }
+                }
+            }
+            for (float v : f) out[idx++] = v;
+        }
+    }
+}
+
 template <typename Traits>
 static void write_tensor_from_pc(const BoardStateT<Traits>& board, int player,
                                  const GameContextT<Traits>& ctx,
-                                 const PCData pc[Traits::kNumPlayers][6], float* out
+                                 const PCData pc[Traits::kNumPlayers][6], float* out,
+                                 const ProbabilityTables& probs
 #ifdef PRO_YAMS_DP_DUEL_EXPERIMENT
                                  , const DuelPCData* duel_cache = nullptr
 #endif
@@ -666,6 +764,23 @@ static void write_tensor_from_pc(const BoardStateT<Traits>& board, int player,
         }
     }
 
+    // Group P (2v2 tensor V3) — SS/LS poison risk with probability, timing and
+    // stakes, per player (canonical order) x column, 7 features:
+    //   defensive (my committed LS = L > 0 with my SS open; unclean included):
+    //     P0 chance an opponent can raise the SS floor to >= L: 1 once realized,
+    //        else 1 - (1 - p(L))^n over the n opponents still able to place SS >= L,
+    //        p(L) = one-turn P(SS >= L) for the column (2 rolls in Turbo)
+    //     P1 reach of the nearest such opponent: 1 / (1 + cells before its SS is legal)
+    //     P2 points at stake: L/30 * coef/18        (0 when not exposed)
+    //     P3 clean bonus at stake: coef/18 if no lower scratch yet (0 when not exposed)
+    //   offensive (an opponent's committed LS I can still push my SS over):
+    //     P4 my one-turn chance p(L_q)   P5 my reach   P6 their stake L_q/30 * coef/18
+    //     taken over the opponent LS that maximises chance * stake.
+    // Opponents only (the teammate is the same team policy). Emitted for 2v2 only.
+    // Emitted here (after Group G) for 2v2; 1v1 appends it after V4 instead.
+    if constexpr (Traits::kGroupPSize > 0 && !std::is_same_v<Traits, Yams1v1>)
+        write_group_p<Traits>(board, ctx, canonical, probs, out, idx);
+
 #ifdef PRO_YAMS_DP_RISK_EXPERIMENT
     if constexpr (std::is_same_v<Traits, Yams1v1>) {
         // The same descriptors as the independent prototype, reusing the
@@ -705,6 +820,11 @@ static void write_tensor_from_pc(const BoardStateT<Traits>& board, int player,
         }
     }
 #endif
+#ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
+    // 1v1 tensor V6 = V4 + Group P, appended last so V1-V4 keep their offsets.
+    if constexpr (std::is_same_v<Traits, Yams1v1>)
+        write_group_p<Traits>(board, ctx, canonical, probs, out, idx);
+#endif
 #ifdef PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT
     if constexpr (std::is_same_v<Traits,Yams1v1>) assert(idx==Traits::kTensorSizeV4);
     else
@@ -732,7 +852,7 @@ void generate_tensor(const BoardStateT<Traits>& board,
         }
     }
 
-    write_tensor_from_pc<Traits>(board, player, ctx, pc, out);
+    write_tensor_from_pc<Traits>(board, player, ctx, pc, out, tables.prob_tables);
 #ifdef PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT
     if constexpr(std::is_same_v<Traits,Yams1v1>) {
         const auto extra=turn_flexibility::features(board,ctx,player,tables);
@@ -823,7 +943,8 @@ void generate_tensor_batch(const BoardStateT<Traits>& board,
             duel_cache[col] = compute_duel_pc(base_pc[0][col], base_pc[1][col], board.coefficients[col]);
 #endif
         write_tensor_from_pc<Traits>(board_clone, player, ctx_clone, base_pc,
-                                     out + static_cast<ptrdiff_t>(i) * Traits::kTensorSize
+                                     out + static_cast<ptrdiff_t>(i) * Traits::kTensorSize,
+                                     tables.prob_tables
 #ifdef PRO_YAMS_DP_DUEL_EXPERIMENT
                                      , duel_cache
 #endif

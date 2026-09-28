@@ -362,3 +362,11 @@ foreach(variant 1v1 2v2)
     target_include_directories(policy_match_paired_${variant} PRIVATE ${CMAKE_SOURCE_DIR}/src)
 endforeach()
 target_compile_definitions(policy_match_paired_2v2 PRIVATE PAIRED_MATCH_2V2)
+
+# Round-robin tournaments on the paired engine (tools/tournament_paired.cc), both variants.
+foreach(variant 1v1 2v2)
+    add_executable(tournament_paired_${variant} ${CMAKE_SOURCE_DIR}/tools/tournament_paired.cc)
+    target_link_libraries(tournament_paired_${variant} PRIVATE eval heuristic model engine solver nlohmann_json::nlohmann_json ${TORCH_LIBRARIES})
+    target_include_directories(tournament_paired_${variant} PRIVATE ${CMAKE_SOURCE_DIR}/src)
+endforeach()
+target_compile_definitions(tournament_paired_2v2 PRIVATE PAIRED_MATCH_2V2)

@@ -1,0 +1,20 @@
+GroupP-1v1-soup-150-350	nn	checkpoints/exploration_1v1/long_v4_soups/p1_150_350
+GroupP-1v1-350k	nn	checkpoints/exploration_1v1/poison_1v1/checkpoint_step_350000
+TDfix-soup-250-400 (prev best)	nn	checkpoints/exploration_1v1/long_v4_soups/tdfix_250_400
+TDfix-soup-125-400	nn	checkpoints/exploration_1v1/long_v4_soups/tdfix_125_400
+Plateau-soup-60-120	nn	checkpoints/exploration_1v1/long_v4_soups/plateau_60_120
+EMA-520k	nn	checkpoints/exploration_1v1/ema1/ema/checkpoint_step_520000
+Sweep-v1 (Sep best)	nn	checkpoints/endgame_pilot/sweep_v1/shell_155
+Sweep-v2s3	nn	checkpoints/endgame_pilot/sweep_v2_s3/shell_155
+SP10-500k	nn	checkpoints/mlp-256/selfplay10/checkpoint_step_500000
+SP10-200k	nn	checkpoints/mlp-256/selfplay10/checkpoint_step_200000
+RunB-800k (512-wide)	nn	checkpoints/mlp-512/selfplay12/checkpoint_step_800000
+SP9-500k	nn	checkpoints/mlp-256/selfplay9/checkpoint_step_500000
+SP8-300k	nn	checkpoints/mlp-256/selfplay8/checkpoint_step_300000
+SP6-50k	nn	checkpoints/mlp-256/selfplay6/checkpoint_step_50000
+SP4-120k	nn	checkpoints/mlp-256/selfplay4/checkpoint_step_120000
+SP2-300k	nn	checkpoints/mlp-256/selfplay2/checkpoint_step_300000
+Heuristic-V1	heuristic	1
+Heuristic-V2	heuristic	2
+Heuristic-V3	heuristic	3
+Heuristic-V17	heuristic	17

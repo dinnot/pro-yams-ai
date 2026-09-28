@@ -1,0 +1,112 @@
+{
+  "device": "cuda",
+  "elapsed_seconds": 3479.068207003,
+  "games": 349600,
+  "games_per_pair": 1840,
+  "pairs": 190,
+  "participants": [
+    {
+      "kind": "nn",
+      "name": "GroupP-1v1-soup-150-350",
+      "spec": "checkpoints/exploration_1v1/long_v4_soups/p1_150_350"
+    },
+    {
+      "kind": "nn",
+      "name": "GroupP-1v1-350k",
+      "spec": "checkpoints/exploration_1v1/poison_1v1/checkpoint_step_350000"
+    },
+    {
+      "kind": "nn",
+      "name": "TDfix-soup-250-400 (prev best)",
+      "spec": "checkpoints/exploration_1v1/long_v4_soups/tdfix_250_400"
+    },
+    {
+      "kind": "nn",
+      "name": "TDfix-soup-125-400",
+      "spec": "checkpoints/exploration_1v1/long_v4_soups/tdfix_125_400"
+    },
+    {
+      "kind": "nn",
+      "name": "Plateau-soup-60-120",
+      "spec": "checkpoints/exploration_1v1/long_v4_soups/plateau_60_120"
+    },
+    {
+      "kind": "nn",
+      "name": "EMA-520k",
+      "spec": "checkpoints/exploration_1v1/ema1/ema/checkpoint_step_520000"
+    },
+    {
+      "kind": "nn",
+      "name": "Sweep-v1 (Sep best)",
+      "spec": "checkpoints/endgame_pilot/sweep_v1/shell_155"
+    },
+    {
+      "kind": "nn",
+      "name": "Sweep-v2s3",
+      "spec": "checkpoints/endgame_pilot/sweep_v2_s3/shell_155"
+    },
+    {
+      "kind": "nn",
+      "name": "SP10-500k",
+      "spec": "checkpoints/mlp-256/selfplay10/checkpoint_step_500000"
+    },
+    {
+      "kind": "nn",
+      "name": "SP10-200k",
+      "spec": "checkpoints/mlp-256/selfplay10/checkpoint_step_200000"
+    },
+    {
+      "kind": "nn",
+      "name": "RunB-800k (512-wide)",
+      "spec": "checkpoints/mlp-512/selfplay12/checkpoint_step_800000"
+    },
+    {
+      "kind": "nn",
+      "name": "SP9-500k",
+      "spec": "checkpoints/mlp-256/selfplay9/checkpoint_step_500000"
+    },
+    {
+      "kind": "nn",
+      "name": "SP8-300k",
+      "spec": "checkpoints/mlp-256/selfplay8/checkpoint_step_300000"
+    },
+    {
+      "kind": "nn",
+      "name": "SP6-50k",
+      "spec": "checkpoints/mlp-256/selfplay6/checkpoint_step_50000"
+    },
+    {
+      "kind": "nn",
+      "name": "SP4-120k",
+      "spec": "checkpoints/mlp-256/selfplay4/checkpoint_step_120000"
+    },
+    {
+      "kind": "nn",
+      "name": "SP2-300k",
+      "spec": "checkpoints/mlp-256/selfplay2/checkpoint_step_300000"
+    },
+    {
+      "kind": "heuristic",
+      "name": "Heuristic-V1",
+      "spec": "1"
+    },
+    {
+      "kind": "heuristic",
+      "name": "Heuristic-V2",
+      "spec": "2"
+    },
+    {
+      "kind": "heuristic",
+      "name": "Heuristic-V3",
+      "spec": "3"
+    },
+    {
+      "kind": "heuristic",
+      "name": "Heuristic-V17",
+      "spec": "17"
+    }
+  ],
+  "seed": 41000000000,
+  "turn_coupling": true,
+  "variant": "1v1"
+}

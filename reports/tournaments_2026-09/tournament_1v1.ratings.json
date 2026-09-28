@@ -1,0 +1,576 @@
+{
+  "meta": {
+    "device": "cuda",
+    "elapsed_seconds": 3479.068207003,
+    "games": 349600,
+    "games_per_pair": 1840,
+    "pairs": 190,
+    "participants": [
+      {
+        "kind": "nn",
+        "name": "GroupP-1v1-soup-150-350",
+        "spec": "checkpoints/exploration_1v1/long_v4_soups/p1_150_350"
+      },
+      {
+        "kind": "nn",
+        "name": "GroupP-1v1-350k",
+        "spec": "checkpoints/exploration_1v1/poison_1v1/checkpoint_step_350000"
+      },
+      {
+        "kind": "nn",
+        "name": "TDfix-soup-250-400 (prev best)",
+        "spec": "checkpoints/exploration_1v1/long_v4_soups/tdfix_250_400"
+      },
+      {
+        "kind": "nn",
+        "name": "TDfix-soup-125-400",
+        "spec": "checkpoints/exploration_1v1/long_v4_soups/tdfix_125_400"
+      },
+      {
+        "kind": "nn",
+        "name": "Plateau-soup-60-120",
+        "spec": "checkpoints/exploration_1v1/long_v4_soups/plateau_60_120"
+      },
+      {
+        "kind": "nn",
+        "name": "EMA-520k",
+        "spec": "checkpoints/exploration_1v1/ema1/ema/checkpoint_step_520000"
+      },
+      {
+        "kind": "nn",
+        "name": "Sweep-v1 (Sep best)",
+        "spec": "checkpoints/endgame_pilot/sweep_v1/shell_155"
+      },
+      {
+        "kind": "nn",
+        "name": "Sweep-v2s3",
+        "spec": "checkpoints/endgame_pilot/sweep_v2_s3/shell_155"
+      },
+      {
+        "kind": "nn",
+        "name": "SP10-500k",
+        "spec": "checkpoints/mlp-256/selfplay10/checkpoint_step_500000"
+      },
+      {
+        "kind": "nn",
+        "name": "SP10-200k",
+        "spec": "checkpoints/mlp-256/selfplay10/checkpoint_step_200000"
+      },
+      {
+        "kind": "nn",
+        "name": "RunB-800k (512-wide)",
+        "spec": "checkpoints/mlp-512/selfplay12/checkpoint_step_800000"
+      },
+      {
+        "kind": "nn",
+        "name": "SP9-500k",
+        "spec": "checkpoints/mlp-256/selfplay9/checkpoint_step_500000"
+      },
+      {
+        "kind": "nn",
+        "name": "SP8-300k",
+        "spec": "checkpoints/mlp-256/selfplay8/checkpoint_step_300000"
+      },
+      {
+        "kind": "nn",
+        "name": "SP6-50k",
+        "spec": "checkpoints/mlp-256/selfplay6/checkpoint_step_50000"
+      },
+      {
+        "kind": "nn",
+        "name": "SP4-120k",
+        "spec": "checkpoints/mlp-256/selfplay4/checkpoint_step_120000"
+      },
+      {
+        "kind": "nn",
+        "name": "SP2-300k",
+        "spec": "checkpoints/mlp-256/selfplay2/checkpoint_step_300000"
+      },
+      {
+        "kind": "heuristic",
+        "name": "Heuristic-V1",
+        "spec": "1"
+      },
+      {
+        "kind": "heuristic",
+        "name": "Heuristic-V2",
+        "spec": "2"
+      },
+      {
+        "kind": "heuristic",
+        "name": "Heuristic-V3",
+        "spec": "3"
+      },
+      {
+        "kind": "heuristic",
+        "name": "Heuristic-V17",
+        "spec": "17"
+      }
+    ],
+    "seed": 41000000000,
+    "turn_coupling": true,
+    "variant": "1v1"
+  },
+  "ratings": [
+    {
+      "rank": 1,
+      "name": "GroupP-1v1-soup-150-350",
+      "kind": "nn",
+      "spec": "checkpoints/exploration_1v1/long_v4_soups/p1_150_350",
+      "elo": 1598.5225563261567,
+      "elo_ci95": [
+        1595.938255530934,
+        1601.3998944735063
+      ],
+      "win_rate": 0.6193506864988558,
+      "games": 34960,
+      "wins": 21650,
+      "draws": 5,
+      "losses": 13305,
+      "poisoned_wipes_per_game": 0.031578947368421054,
+      "wipes_per_game": 0.10832379862700228,
+      "elo_vs_reference": [
+        5.275996097151392,
+        -0.010840805376346907,
+        10.32345912890446
+      ]
+    },
+    {
+      "rank": 2,
+      "name": "TDfix-soup-125-400",
+      "kind": "nn",
+      "spec": "checkpoints/exploration_1v1/long_v4_soups/tdfix_125_400",
+      "elo": 1593.5384663219902,
+      "elo_ci95": [
+        1590.401354135809,
+        1596.5672824938397
+      ],
+      "win_rate": 0.6127717391304348,
+      "games": 34960,
+      "wins": 21420,
+      "draws": 5,
+      "losses": 13535,
+      "poisoned_wipes_per_game": 0.062271167048054916,
+      "wipes_per_game": 0.1419908466819222,
+      "elo_vs_reference": [
+        0.2919060929848456,
+        -3.9636035748078484,
+        5.474970975585165
+      ]
+    },
+    {
+      "rank": 3,
+      "name": "TDfix-soup-250-400 (prev best)",
+      "kind": "nn",
+      "spec": "checkpoints/exploration_1v1/long_v4_soups/tdfix_250_400",
+      "elo": 1593.2465602290054,
+      "elo_ci95": [
+        1589.223072831346,
+        1596.3676325344738
+      ],
+      "win_rate": 0.6123855835240275,
+      "games": 34960,
+      "wins": 21406,
+      "draws": 6,
+      "losses": 13548,
+      "poisoned_wipes_per_game": 0.061155606407322656,
+      "wipes_per_game": 0.13707093821510297,
+      "elo_vs_reference": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "rank": 4,
+      "name": "EMA-520k",
+      "kind": "nn",
+      "spec": "checkpoints/exploration_1v1/ema1/ema/checkpoint_step_520000",
+      "elo": 1592.2956349812325,
+      "elo_ci95": [
+        1589.2211999496005,
+        1595.192909074307
+      ],
+      "win_rate": 0.6111270022883295,
+      "games": 34960,
+      "wins": 21363,
+      "draws": 4,
+      "losses": 13593,
+      "poisoned_wipes_per_game": 0.06258581235697941,
+      "wipes_per_game": 0.13872997711670482,
+      "elo_vs_reference": [
+        -0.9509252477728296,
+        -5.0657068869650175,
+        3.6602910809051536
+      ]
+    },
+    {
+      "rank": 5,
+      "name": "GroupP-1v1-350k",
+      "kind": "nn",
+      "spec": "checkpoints/exploration_1v1/poison_1v1/checkpoint_step_350000",
+      "elo": 1588.962150268751,
+      "elo_ci95": [
+        1586.3042586400811,
+        1592.2391358450361
+      ],
+      "win_rate": 0.6067076659038901,
+      "games": 34960,
+      "wins": 21210,
+      "draws": 1,
+      "losses": 13749,
+      "poisoned_wipes_per_game": 0.04033180778032037,
+      "wipes_per_game": 0.11987986270022884,
+      "elo_vs_reference": [
+        -4.284409960254379,
+        -8.507400796927413,
+        0.2485652916188883
+      ]
+    },
+    {
+      "rank": 6,
+      "name": "Plateau-soup-60-120",
+      "kind": "nn",
+      "spec": "checkpoints/exploration_1v1/long_v4_soups/plateau_60_120",
+      "elo": 1588.4127693975531,
+      "elo_ci95": [
+        1585.350155258546,
+        1591.7579394060622
+      ],
+      "win_rate": 0.6059782608695652,
+      "games": 34960,
+      "wins": 21184,
+      "draws": 2,
+      "losses": 13774,
+      "poisoned_wipes_per_game": 0.05689359267734554,
+      "wipes_per_game": 0.13724256292906178,
+      "elo_vs_reference": [
+        -4.833790831452234,
+        -9.004400703937108,
+        -0.6154830173079517
+      ]
+    },
+    {
+      "rank": 7,
+      "name": "Sweep-v2s3",
+      "kind": "nn",
+      "spec": "checkpoints/endgame_pilot/sweep_v2_s3/shell_155",
+      "elo": 1579.511950467016,
+      "elo_ci95": [
+        1576.6943953439086,
+        1582.7231367196582
+      ],
+      "win_rate": 0.5941218535469107,
+      "games": 34960,
+      "wins": 20769,
+      "draws": 3,
+      "losses": 14188,
+      "poisoned_wipes_per_game": 0.06332951945080091,
+      "wipes_per_game": 0.1461384439359268,
+      "elo_vs_reference": [
+        -13.734609761989304,
+        -17.268161388023373,
+        -9.51889468142167
+      ]
+    },
+    {
+      "rank": 8,
+      "name": "Sweep-v1 (Sep best)",
+      "kind": "nn",
+      "spec": "checkpoints/endgame_pilot/sweep_v1/shell_155",
+      "elo": 1579.2657367694158,
+      "elo_ci95": [
+        1576.6885791955015,
+        1582.408715667591
+      ],
+      "win_rate": 0.5937929061784897,
+      "games": 34960,
+      "wins": 20758,
+      "draws": 2,
+      "losses": 14200,
+      "poisoned_wipes_per_game": 0.053747139588100686,
+      "wipes_per_game": 0.1340675057208238,
+      "elo_vs_reference": [
+        -13.980823459589601,
+        -17.663265872610054,
+        -9.804676175449686
+      ]
+    },
+    {
+      "rank": 9,
+      "name": "SP10-500k",
+      "kind": "nn",
+      "spec": "checkpoints/mlp-256/selfplay10/checkpoint_step_500000",
+      "elo": 1577.3828677971871,
+      "elo_ci95": [
+        1574.4752805831818,
+        1579.9278131797216
+      ],
+      "win_rate": 0.5912757437070938,
+      "games": 34960,
+      "wins": 20670,
+      "draws": 2,
+      "losses": 14288,
+      "poisoned_wipes_per_game": 0.05574942791762014,
+      "wipes_per_game": 0.13995995423340962,
+      "elo_vs_reference": [
+        -15.863692431818208,
+        -20.75418207642224,
+        -11.617623084779098
+      ]
+    },
+    {
+      "rank": 10,
+      "name": "RunB-800k (512-wide)",
+      "kind": "nn",
+      "spec": "checkpoints/mlp-512/selfplay12/checkpoint_step_800000",
+      "elo": 1574.8613198760268,
+      "elo_ci95": [
+        1572.0247488463915,
+        1577.669695268072
+      ],
+      "win_rate": 0.5879004576659039,
+      "games": 34960,
+      "wins": 20552,
+      "draws": 2,
+      "losses": 14406,
+      "poisoned_wipes_per_game": 0.04982837528604119,
+      "wipes_per_game": 0.1120137299771167,
+      "elo_vs_reference": [
+        -18.3852403529786,
+        -22.75247239887426,
+        -14.175404523136649
+      ]
+    },
+    {
+      "rank": 11,
+      "name": "SP10-200k",
+      "kind": "nn",
+      "spec": "checkpoints/mlp-256/selfplay10/checkpoint_step_200000",
+      "elo": 1567.3271632554088,
+      "elo_ci95": [
+        1564.356526471851,
+        1570.6916484866945
+      ],
+      "win_rate": 0.5777889016018307,
+      "games": 34960,
+      "wins": 20199,
+      "draws": 1,
+      "losses": 14760,
+      "poisoned_wipes_per_game": 0.05134439359267735,
+      "wipes_per_game": 0.14284897025171625,
+      "elo_vs_reference": [
+        -25.919396973596577,
+        -29.78739426346624,
+        -20.8302444076337
+      ]
+    },
+    {
+      "rank": 12,
+      "name": "SP9-500k",
+      "kind": "nn",
+      "spec": "checkpoints/mlp-256/selfplay9/checkpoint_step_500000",
+      "elo": 1557.3370343516503,
+      "elo_ci95": [
+        1554.8235547917004,
+        1560.3159772582273
+      ],
+      "win_rate": 0.5643306636155606,
+      "games": 34960,
+      "wins": 19725,
+      "draws": 8,
+      "losses": 15227,
+      "poisoned_wipes_per_game": 0.06370137299771167,
+      "wipes_per_game": 0.15331807780320367,
+      "elo_vs_reference": [
+        -35.90952587735501,
+        -39.6076212292528,
+        -31.515057203567267
+      ]
+    },
+    {
+      "rank": 13,
+      "name": "SP4-120k",
+      "kind": "nn",
+      "spec": "checkpoints/mlp-256/selfplay4/checkpoint_step_120000",
+      "elo": 1526.6163340361682,
+      "elo_ci95": [
+        1523.6866422964433,
+        1529.5834333917037
+      ],
+      "win_rate": 0.5227688787185355,
+      "games": 34960,
+      "wins": 18274,
+      "draws": 4,
+      "losses": 16682,
+      "poisoned_wipes_per_game": 0.0709954233409611,
+      "wipes_per_game": 0.15669336384439359,
+      "elo_vs_reference": [
+        -66.6302261928372,
+        -70.98022384394721,
+        -61.756746423199274
+      ]
+    },
+    {
+      "rank": 14,
+      "name": "SP8-300k",
+      "kind": "nn",
+      "spec": "checkpoints/mlp-256/selfplay8/checkpoint_step_300000",
+      "elo": 1519.4796979695047,
+      "elo_ci95": [
+        1516.2117129884566,
+        1522.628966678851
+      ],
+      "win_rate": 0.5131149885583524,
+      "games": 34960,
+      "wins": 17935,
+      "draws": 7,
+      "losses": 17018,
+      "poisoned_wipes_per_game": 0.07485697940503433,
+      "wipes_per_game": 0.1562070938215103,
+      "elo_vs_reference": [
+        -73.76686225950061,
+        -78.46313826492701,
+        -69.19706101426186
+      ]
+    },
+    {
+      "rank": 15,
+      "name": "SP6-50k",
+      "kind": "nn",
+      "spec": "checkpoints/mlp-256/selfplay6/checkpoint_step_50000",
+      "elo": 1515.118861460864,
+      "elo_ci95": [
+        1512.144839215764,
+        1518.253199771599
+      ],
+      "win_rate": 0.5072225400457666,
+      "games": 34960,
+      "wins": 17731,
+      "draws": 3,
+      "losses": 17226,
+      "poisoned_wipes_per_game": 0.06350114416475973,
+      "wipes_per_game": 0.12923340961098398,
+      "elo_vs_reference": [
+        -78.12769876814127,
+        -82.29987054519142,
+        -72.82305630154633
+      ]
+    },
+    {
+      "rank": 16,
+      "name": "SP2-300k",
+      "kind": "nn",
+      "spec": "checkpoints/mlp-256/selfplay2/checkpoint_step_300000",
+      "elo": 1501.459400378452,
+      "elo_ci95": [
+        1498.3248476033898,
+        1504.852876002348
+      ],
+      "win_rate": 0.4888157894736842,
+      "games": 34960,
+      "wins": 17087,
+      "draws": 4,
+      "losses": 17869,
+      "poisoned_wipes_per_game": 0.09708237986270023,
+      "wipes_per_game": 0.1818649885583524,
+      "elo_vs_reference": [
+        -91.78715985055328,
+        -96.04590890671989,
+        -87.03584228197224
+      ]
+    },
+    {
+      "rank": 17,
+      "name": "Heuristic-V17",
+      "kind": "heuristic",
+      "spec": "17",
+      "elo": 1303.628742957352,
+      "elo_ci95": [
+        1300.245715801188,
+        1307.274647081417
+      ],
+      "win_rate": 0.25124427917620135,
+      "games": 34960,
+      "wins": 8782,
+      "draws": 3,
+      "losses": 26175,
+      "poisoned_wipes_per_game": 0.0056350114416475975,
+      "wipes_per_game": 0.041933638443935925,
+      "elo_vs_reference": [
+        -289.6178172716534,
+        -294.07965619267816,
+        -284.6756602548628
+      ]
+    },
+    {
+      "rank": 18,
+      "name": "Heuristic-V3",
+      "kind": "heuristic",
+      "spec": "3",
+      "elo": 1276.2163631350002,
+      "elo_ci95": [
+        1271.8337810503708,
+        1280.6560486843553
+      ],
+      "win_rate": 0.22474256292906178,
+      "games": 34960,
+      "wins": 7855,
+      "draws": 4,
+      "losses": 27101,
+      "poisoned_wipes_per_game": 0.02677345537757437,
+      "wipes_per_game": 0.07139588100686499,
+      "elo_vs_reference": [
+        -317.0301970940052,
+        -322.03001020457464,
+        -311.109113792621
+      ]
+    },
+    {
+      "rank": 19,
+      "name": "Heuristic-V2",
+      "kind": "heuristic",
+      "spec": "2",
+      "elo": 1273.7897622018081,
+      "elo_ci95": [
+        1270.0163772141716,
+        1277.5256849717182
+      ],
+      "win_rate": 0.22248283752860412,
+      "games": 34960,
+      "wins": 7777,
+      "draws": 2,
+      "losses": 27181,
+      "poisoned_wipes_per_game": 0.02465675057208238,
+      "wipes_per_game": 0.06990846681922197,
+      "elo_vs_reference": [
+        -319.45679802719724,
+        -323.9873789789026,
+        -314.55847951474766
+      ]
+    },
+    {
+      "rank": 20,
+      "name": "Heuristic-V1",
+      "kind": "heuristic",
+      "spec": "1",
+      "elo": 1093.0266278194572,
+      "elo_ci95": [
+        1087.5607562999592,
+        1099.191301789925
+      ],
+      "win_rate": 0.0920766590389016,
+      "games": 34960,
+      "wins": 3218,
+      "draws": 2,
+      "losses": 31740,
+      "poisoned_wipes_per_game": 0.15675057208237986,
+      "wipes_per_game": 0.3582951945080092,
+      "elo_vs_reference": [
+        -500.21993240954816,
+        -506.37633944541653,
+        -493.8362730939132
+      ]
+    }
+  ]
+}

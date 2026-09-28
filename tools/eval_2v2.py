@@ -34,11 +34,21 @@ def main():
                'se': se, 'ci95': [score - 1.959964 * se, score + 1.959964 * se],
                'ci99': [score - 2.575829 * se, score + 2.575829 * se],
                'wins': d['wins_a'], 'losses': d['wins_b'], 'draws': d['draws'],
-               'elapsed_seconds': d['elapsed_seconds']}
+               'elapsed_seconds': d['elapsed_seconds'],
+               'ls_wipes_per_game': d.get('ls_wipes_per_game'),
+               'ls_wiped_value_per_game': d.get('ls_wiped_value_per_game'),
+               'games_with_ls_wipe': d.get('games_with_ls_wipe'),
+               'ls_wipes_poisoned_per_game': d.get('ls_wipes_poisoned_per_game')}
     (OUT / f'eval_{name}.summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     print(f"{name}: {100*score:.3f}%  95% [{100*summary['ci95'][0]:.2f}, {100*summary['ci95'][1]:.2f}]"
           f"  99% [{100*summary['ci99'][0]:.2f}, {100*summary['ci99'][1]:.2f}]  ({games} games,"
           f" {d['elapsed_seconds']:.0f}s)")
+    if 'ls_wipes_per_game' in d:
+        w, v = d['ls_wipes_per_game'], d['ls_wiped_value_per_game']
+        print(f"  LS wipes/game  A {w[0]:.4f}  B {w[1]:.4f}   wiped LSxcoef/game  A {v[0]:.1f}  B {v[1]:.1f}")
+        if 'ls_wipes_poisoned_per_game' in d:
+            pz = d['ls_wipes_poisoned_per_game']
+            print(f"  poisoned wipes/game  A {pz[0]:.4f}  B {pz[1]:.4f}   self-inflicted  A {w[0]-pz[0]:.4f}  B {w[1]-pz[1]:.4f}")
 
 
 if __name__ == '__main__':

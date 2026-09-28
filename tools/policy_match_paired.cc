@@ -3,6 +3,7 @@
 // Confidence intervals use seed-pair averages. Optional logical-turn dice
 // alignment changes only Monte Carlo coupling, not the intended chance law.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -152,6 +153,15 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("real DP cache is required");
     Models models[2] = {load_models(paths[0], device), load_models(paths[1], device)};
     std::vector<int> margins(games, std::numeric_limits<int>::min());
+    // SS/LS mutual-destruction tracking: a committed positive LS that later
+    // reads 0 was wiped (its SS scratched). Per game and side (0 = A, 1 = B):
+    // count, and LS points x column coefficient lost.
+    std::vector<std::array<int, 2>> ls_wipes(games, {0, 0});
+    std::vector<std::array<int, 2>> ls_wiped_value(games, {0, 0});
+    // Wipes whose SS had already been poisoned (shared SS floor >= own LS before
+    // the scratching move): the blunder Group P targets. The rest are
+    // self-inflicted (own dice never fitted the band below the LS).
+    std::vector<std::array<int, 2>> ls_wipes_poisoned(games, {0, 0});
     std::atomic<int> next_game{0}, completed{0}, verified{0}, reference_mismatches{0};
     std::atomic<bool> abort{false};
     std::mutex mutex;
@@ -212,7 +222,24 @@ int main(int argc, char** argv) try {
                         for (int r = 0; r < buffers[g].request_count; ++r)
                             buffers[g].evs[r] = values[sides[g]][offsets[g]+r];
                         int before = states[g].board.cells_filled;
+                        int8_t ls_before[G::kNumPlayers][kNumColumns];
+                        int8_t ss_floor_before[kNumColumns];
+                        for (int c = 0; c < kNumColumns; ++c)
+                            ss_floor_before[c] = ctxs[g].golden_max[c][kRowSS];
+                        for (int p = 0; p < G::kNumPlayers; ++p)
+                            for (int c = 0; c < kNumColumns; ++c)
+                                ls_before[p][c] = states[g].board.cells[p][c][kRowLS];
                         versioned_turn_finish<G>(states[g], ctxs[g], *tables, buffers[g], greedy, rngs[g]);
+                        for (int p = 0; p < G::kNumPlayers; ++p)
+                            for (int c = 0; c < kNumColumns; ++c)
+                                if (ls_before[p][c] > 0 && states[g].board.cells[p][c][kRowLS] == 0) {
+                                    const int side = is_a_mover(p, (first+g)%2) ? 0 : 1;
+                                    ++ls_wipes[first+g][side];
+                                    ls_wiped_value[first+g][side] +=
+                                        ls_before[p][c] * states[g].board.coefficients[c];
+                                    if (ss_floor_before[c] >= ls_before[p][c])
+                                        ++ls_wipes_poisoned[first+g][side];
+                                }
                         if(turn_coupling)align_turn(states[g],rngs[g],game_seed(seed,first+g));
                         if (states[g].board.cells_filled != before+1)
                             throw std::runtime_error("turn did not advance exactly one placement");
@@ -277,6 +304,20 @@ int main(int argc, char** argv) try {
         {"max_reference_value_error",max_reference_value_error},
         {"lucky_yams",true}, {"dp_mode","real"}, {"complete",true},
         {"elapsed_seconds",std::chrono::duration<double>(std::chrono::steady_clock::now()-start_time).count()}};
+    double wipes[2] = {0, 0}, wiped_value[2] = {0, 0}, poisoned[2] = {0, 0};
+    int games_with_wipe[2] = {0, 0};
+    for (int i = 0; i < games; ++i)
+        for (int side = 0; side < 2; ++side) {
+            wipes[side] += ls_wipes[i][side];
+            wiped_value[side] += ls_wiped_value[i][side];
+            games_with_wipe[side] += ls_wipes[i][side] > 0;
+            poisoned[side] += ls_wipes_poisoned[i][side];
+        }
+    report["ls_wipes_per_game"] = {wipes[0] / games, wipes[1] / games};
+    report["ls_wiped_value_per_game"] = {wiped_value[0] / games, wiped_value[1] / games};
+    report["games_with_ls_wipe"] = {games_with_wipe[0], games_with_wipe[1]};
+    report["ls_wipes_poisoned_per_game"] = {poisoned[0] / games, poisoned[1] / games};
+    report["ls_wipe_unit"] = "[A, B]; per side per game; value = LS points x column coefficient";
     report["paired_seeds"]=true;
     report["independent_pairs"]=pairs;
     report["turn_coupling"]=turn_coupling;

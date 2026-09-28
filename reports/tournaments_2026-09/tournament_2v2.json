@@ -1,0 +1,112 @@
+{
+  "device": "cuda",
+  "elapsed_seconds": 10381.104782497,
+  "games": 349600,
+  "games_per_pair": 1840,
+  "pairs": 190,
+  "participants": [
+    {
+      "kind": "nn",
+      "name": "GroupP-soup-90-210",
+      "spec": "checkpoints/exploration_2v2/soups/gp_90_210"
+    },
+    {
+      "kind": "nn",
+      "name": "GroupP-soup-150-210",
+      "spec": "checkpoints/exploration_2v2/soups/gp_150_210"
+    },
+    {
+      "kind": "nn",
+      "name": "GroupP-soup-60-150",
+      "spec": "checkpoints/exploration_2v2/soups/gp_60_150"
+    },
+    {
+      "kind": "nn",
+      "name": "GroupP-150k",
+      "spec": "checkpoints/exploration_2v2/groupp/checkpoint_step_150000"
+    },
+    {
+      "kind": "nn",
+      "name": "Soup-120-315 (prev best)",
+      "spec": "checkpoints/exploration_2v2/soups/soup_120_315"
+    },
+    {
+      "kind": "nn",
+      "name": "Soup-20-120",
+      "spec": "checkpoints/exploration_2v2/soups/soup_20_120"
+    },
+    {
+      "kind": "nn",
+      "name": "Soup-20-315",
+      "spec": "checkpoints/exploration_2v2/soups/soup_20_315"
+    },
+    {
+      "kind": "nn",
+      "name": "LongTDfix-30k",
+      "spec": "checkpoints/exploration_2v2/long_tdfix/checkpoint_step_30000"
+    },
+    {
+      "kind": "nn",
+      "name": "GroupP-30k",
+      "spec": "checkpoints/exploration_2v2/groupp/checkpoint_step_30000"
+    },
+    {
+      "kind": "nn",
+      "name": "soup5 (Aug best)",
+      "spec": "checkpoints/endgame_2v2/soup/soup5"
+    },
+    {
+      "kind": "nn",
+      "name": "Endgame-v4-backup-121k",
+      "spec": "checkpoints/endgame_2v2/v4_backup_121k/shell_311"
+    },
+    {
+      "kind": "nn",
+      "name": "SP3-450k",
+      "spec": "checkpoints/2v2/mlp-512/selfplay3/checkpoint_step_450000"
+    },
+    {
+      "kind": "nn",
+      "name": "SP3-300k",
+      "spec": "checkpoints/2v2/mlp-512/selfplay3/checkpoint_step_300000"
+    },
+    {
+      "kind": "nn",
+      "name": "SP2-100k",
+      "spec": "checkpoints/2v2/mlp-512/selfplay2/checkpoint_step_100000"
+    },
+    {
+      "kind": "nn",
+      "name": "Distil-v16-mse-170k",
+      "spec": "checkpoints/distil_v16_mse_2v2/checkpoint_step_170000"
+    },
+    {
+      "kind": "nn",
+      "name": "Distil-v14-mse-v2-200k",
+      "spec": "checkpoints/distil_v14_mse_2v2_v2/checkpoint_step_200000"
+    },
+    {
+      "kind": "heuristic",
+      "name": "Heuristic-V1",
+      "spec": "1"
+    },
+    {
+      "kind": "heuristic",
+      "name": "Heuristic-V2",
+      "spec": "2"
+    },
+    {
+      "kind": "heuristic",
+      "name": "Heuristic-V3",
+      "spec": "3"
+    },
+    {
+      "kind": "heuristic",
+      "name": "Heuristic-V17",
+      "spec": "17"
+    }
+  ],
+  "seed": 51000000000,
+  "turn_coupling": true,
+  "variant": "2v2"
+}
