@@ -79,6 +79,17 @@ add_executable(dp_latency_bench dp_latency_bench.cc)
 target_link_libraries(dp_latency_bench PRIVATE dp_tables_distilled engine solver model ${TORCH_LIBRARIES})
 target_include_directories(dp_latency_bench PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
+# dp_cache_profile — distilled-DP decision profile (calls, repeats, time share)
+# and exact-memoisation check/speed-up via solver/dp_tables_caching.h.
+add_executable(dp_cache_profile dp_cache_profile.cc)
+target_link_libraries(dp_cache_profile PRIVATE dp_tables_distilled engine solver model ${TORCH_LIBRARIES})
+target_include_directories(dp_cache_profile PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+# mem_probe — resident memory per startup stage of a distilled-mode process.
+add_executable(mem_probe mem_probe.cc)
+target_link_libraries(mem_probe PRIVATE dp_tables_distilled engine solver model ${TORCH_LIBRARIES})
+target_include_directories(mem_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
 # dp_t5_probe — one-off experiment tool: samples the dense upper-variance table
 # (dp_t5) so its compressibility can be assessed offline, before committing to a
 # distillation pipeline + DPDistilledBackend interface change for it.

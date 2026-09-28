@@ -1,4 +1,7 @@
-build/
+# Every local build tree (build/, build-cpu/, build-serve-v6/, ...). build-cpu/ in
+# particular must stay out: the image builds into /src/build-cpu and a host
+# CMakeCache.txt there would break or pollute it.
+build*/
 checkpoints/
 logs/
 .git/
@@ -9,3 +12,7 @@ logs/
 # by deploy/stage-assets.sh, which is deliberately not ignored.
 cache/
 recorded_games/
+# Large research outputs, never needed by the image.
+artifacts/
+worktrees/
+reports/

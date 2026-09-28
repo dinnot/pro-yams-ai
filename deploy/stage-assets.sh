@@ -33,6 +33,11 @@ mkdir -p "${ASSETS_DIR}/weights/1v1" "${ASSETS_DIR}/weights/2v2" "${ASSETS_DIR}/
 # best.model only -- alt1..alt3 are unused by this server (§4.3).
 cp "${SRC_WEIGHTS}/1v1/best.model" "${ASSETS_DIR}/weights/1v1/best.model"
 cp "${SRC_WEIGHTS}/2v2/best.model" "${ASSETS_DIR}/weights/2v2/best.model"
+# Group P 2v2 model (tensor V3; needs only the small probability tables, so it
+# runs in distilled mode). The entrypoint serves it for 2v2 when present.
+if [[ -f "${SRC_WEIGHTS}/2v2/best-v3.model" ]]; then
+    cp "${SRC_WEIGHTS}/2v2/best-v3.model" "${ASSETS_DIR}/weights/2v2/best-v3.model"
+fi
 
 # Exactly the 5 files DistilledDpBackend opens (src/solver/dp_tables_distilled.cc);
 # fixtures/logs/report are not needed at runtime.

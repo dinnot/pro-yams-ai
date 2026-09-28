@@ -46,6 +46,14 @@ public:
     // per-query tensor allocations.
     size_t resident_bytes() const;
 
+    // Exact memoisation of the upper-section MLP curves: one forward pass per
+    // distinct (T, variant, column state) instead of one per query. Returns
+    // bit-identical values (patches are still applied per point). `capacity`
+    // curves per table (t1, t4); the cache is cleared when full. 0 disables
+    // (the default, so latency benchmarks keep measuring the uncached cost).
+    // ~0.4 KB (t1) and ~0.85 KB (t4) per cached curve.
+    void set_curve_cache_capacity(size_t capacity);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

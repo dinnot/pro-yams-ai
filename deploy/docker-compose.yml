@@ -1,48 +1,41 @@
-# Runs both YamsAI pools from the one image: 1v1 on 50051, 2v2 on 50052.
+# Runs both YamsAI pools from ONE process in one container: 1v1 on 50051,
+# 2v2 on 50052 (VARIANT=both). They share the libtorch runtime and the DP
+# bundle (~half the memory of two containers) but keep separate ports,
+# checkpoints and heartbeat identities, so the backend sees two pools as before.
 # The pro-yams backend points its endpoints1v1 / endpoints2v2 config here.
 #
 #   deploy/stage-assets.sh          # stage baked model/DP data first
 #   docker compose -f deploy/docker-compose.yml up --build
 #
-# Both default to distilled DP mode (fully self-contained, no mounts). To run a
-# pool in real mode (sub-ms/turn, 3.2 GB resident), set DP_MODE=real and
-# uncomment its volume mount of dp_v1.bin -- see the commented lines under yams-1v1.
+# Distilled DP mode (self-contained, no mounts) with the exact curve cache
+# (DP_CURVE_CACHE): ~2-6 ms/decision p50 on a modern CPU. For real mode set
+# DP_MODE=real and mount dp_v1.bin (3.2 GB resident).
 #
 # Heartbeat to the pro-yams backend's live-pool registry (T63) is optional --
-# uncomment BACKEND_URL (and ADVERTISE_ADDR if the backend isn't on this same
+# uncomment BACKEND_URL (and ADVERTISE_ADDR_* if the backend isn't on this same
 # host) to enable it. See README.md's "Heartbeat" section.
+#
+# Single-variant containers still work: VARIANT=1v1|2v2 with PORT/CHECKPOINT/...
 
 services:
-  yams-1v1:
+  yams-ai:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
     image: yams-ai:cpu
     environment:
-      VARIANT: "1v1"
-      PORT: "50051"
-      DP_MODE: "distilled"      # set to "real" to use the mounted dp_v1.bin below
-      DEVICE: "cpu"
-      # BACKEND_URL: "http://127.0.0.1:3000"
-      # ADVERTISE_ADDR: "127.0.0.1:50051"
-    ports:
-      - "50051:50051"
-    # For DP_MODE=real, mount the 3.2 GB cache (host path -> the DP_REAL_CACHE default):
-    # volumes:
-    #   - /home/sorin/pro_yams_ai/cache/dp_tables/dp_v1.bin:/data/dp_v1.bin:ro
-    restart: unless-stopped
-
-  yams-2v2:
-    image: yams-ai:cpu          # reuses the image built by yams-1v1
-    depends_on:
-      - yams-1v1
-    environment:
-      VARIANT: "2v2"
-      PORT: "50052"
+      VARIANT: "both"
+      PORT_1V1: "50051"
+      PORT_2V2: "50052"
       DP_MODE: "distilled"
       DEVICE: "cpu"
+      # BACKEND_URL: "http://127.0.0.1:3000"
+      # ADVERTISE_ADDR_1V1: "127.0.0.1:50051"
+      # ADVERTISE_ADDR_2V2: "127.0.0.1:50052"
     ports:
+      - "50051:50051"
       - "50052:50052"
+    # For DP_MODE=real, mount the 3.2 GB cache (host path -> the DP_REAL_CACHE default):
     # volumes:
     #   - /home/sorin/pro_yams_ai/cache/dp_tables/dp_v1.bin:/data/dp_v1.bin:ro
     restart: unless-stopped

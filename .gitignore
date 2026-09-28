@@ -62,3 +62,5 @@ build-poison-1v1/
 # Raw per-game tournament archives (kept on disk, too large for git)
 reports/**/*.games.csv.gz
 build-serve-v6/
+build-plain/
+build-cpu/

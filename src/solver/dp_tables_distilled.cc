@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -130,14 +132,17 @@ std::vector<LinearLayer> read_dpml(const std::string& path, torch::Device device
     return layers;
 }
 
-std::vector<float> read_q8_plane(std::ifstream& f, size_t n) {
+// Kept quantised in memory (1 byte per entry instead of 4); decoded on read
+// with the same float arithmetic the old eager expansion used, so every
+// returned value is bit-identical.
+std::vector<uint8_t> read_q8_plane(std::ifstream& f, size_t n) {
     std::vector<uint8_t> raw(n);
     f.read(reinterpret_cast<char*>(raw.data()), n);
     if (!f) throw std::runtime_error("q8: truncated table");
-    std::vector<float> out(n);
-    for (size_t i = 0; i < n; ++i) out[i] = raw[i] / 255.0f;
-    return out;
+    return raw;
 }
+inline float q8_prob(uint8_t raw) { return raw / 255.0f; }
+inline float q8_ev(uint8_t raw, float ev_scale) { return (raw / 255.0f) * ev_scale; }
 
 }  // namespace
 
@@ -149,8 +154,8 @@ struct DistilledDpBackend::Impl {
     // t4: body[0..3] (Linear+GELU each), then val head, then mask head.
     std::vector<LinearLayer> t4_layers;  // size 6: body x4 + val + msk
 
-    std::vector<float> mid_prob, mid_ev;
-    std::vector<float> low_prob, low_ev;
+    std::vector<uint8_t> mid_prob, mid_ev;   // raw q8 (see q8_prob / q8_ev)
+    std::vector<uint8_t> low_prob, low_ev;
 
     std::vector<uint32_t> t1_patch_keys;
     std::vector<uint8_t>  t1_patch_vals;
@@ -159,7 +164,61 @@ struct DistilledDpBackend::Impl {
 
     size_t bytes = 0;
 
+    // Curve caches (see set_curve_cache_capacity). Keyed by (t, v, sc).
+    size_t curve_capacity = 0;
+    mutable std::mutex curve_mutex;
+    mutable std::unordered_map<uint32_t, std::vector<float>> t1_curves;          // kT1Out
+    mutable std::unordered_map<uint32_t, std::vector<float>> t4_curves;          // fut | mask (2*kT4Out)
+
+    static uint32_t curve_key(int t, int v, int sc) {
+        return (static_cast<uint32_t>(t) * kNumVariants + static_cast<uint32_t>(v)) * kUpperStates +
+               static_cast<uint32_t>(sc);
+    }
+
     explicit Impl(torch::Device dev) : device(dev) {}
+
+    // Value of the t1 curve at r (1-based), via the cache when enabled.
+    float t1_point(int t, int v, int sc, int r) const {
+        if (curve_capacity == 0) return t1_forward_curve(t, v, sc)[0][r - 1].item<float>();
+        const uint32_t key = curve_key(t, v, sc);
+        {
+            std::lock_guard<std::mutex> lock(curve_mutex);
+            auto it = t1_curves.find(key);
+            if (it != t1_curves.end()) return it->second[r - 1];
+        }
+        torch::Tensor curve = t1_forward_curve(t, v, sc);
+        std::vector<float> values(curve.data_ptr<float>(), curve.data_ptr<float>() + kT1Out);
+        const float out = values[r - 1];
+        std::lock_guard<std::mutex> lock(curve_mutex);
+        if (t1_curves.size() >= curve_capacity) t1_curves.clear();
+        t1_curves.emplace(key, std::move(values));
+        return out;
+    }
+
+    // (fut[s], mask[s]) of the t4 curves, via the cache when enabled.
+    std::pair<float, float> t4_point(int t, int v, int sc, int s) const {
+        if (curve_capacity == 0) {
+            torch::Tensor fut, mask;
+            t4_forward_curves(t, v, sc, fut, mask);
+            return {fut[0][s].item<float>(), mask[0][s].item<float>()};
+        }
+        const uint32_t key = curve_key(t, v, sc);
+        {
+            std::lock_guard<std::mutex> lock(curve_mutex);
+            auto it = t4_curves.find(key);
+            if (it != t4_curves.end()) return {it->second[s], it->second[kT4Out + s]};
+        }
+        torch::Tensor fut, mask;
+        t4_forward_curves(t, v, sc, fut, mask);
+        std::vector<float> values(2 * kT4Out);
+        std::memcpy(values.data(), fut.data_ptr<float>(), kT4Out * sizeof(float));
+        std::memcpy(values.data() + kT4Out, mask.data_ptr<float>(), kT4Out * sizeof(float));
+        const std::pair<float, float> out{values[s], values[kT4Out + s]};
+        std::lock_guard<std::mutex> lock(curve_mutex);
+        if (t4_curves.size() >= curve_capacity) t4_curves.clear();
+        t4_curves.emplace(key, std::move(values));
+        return out;
+    }
 
     torch::Tensor t1_forward_curve(int t, int v, int sc) const {
         float feat[kFeatDim];
@@ -199,7 +258,7 @@ DistilledDpBackend::DistilledDpBackend(const std::string& artifacts_dir, torch::
     impl_->t4_layers = read_dpml(dir + sep + "t4.dpml", device, /*kind=*/2, /*n_linear=*/6, &impl_->bytes);
 
     auto load_q8 = [&](const std::string& name, int per_tv_states,
-                       std::vector<float>& prob, std::vector<float>& ev, float ev_scale) {
+                       std::vector<uint8_t>& prob, std::vector<uint8_t>& ev) {
         std::ifstream f(dir + sep + name, std::ios::binary);
         if (!f) throw std::runtime_error("q8: cannot open " + name);
         uint32_t magic = 0, states = 0;
@@ -212,13 +271,11 @@ DistilledDpBackend::DistilledDpBackend(const std::string& artifacts_dir, torch::
         }
         const size_t n_total = static_cast<size_t>(kNumTurns) * kNumVariants * per_tv_states;
         prob = read_q8_plane(f, n_total);
-        std::vector<float> ev_raw = read_q8_plane(f, n_total);
-        ev.resize(n_total);
-        for (size_t i = 0; i < n_total; ++i) ev[i] = ev_raw[i] * ev_scale;
+        ev = read_q8_plane(f, n_total);
         impl_->bytes += 2 * n_total;
     };
-    load_q8("mid.q8", kMiddleStates, impl_->mid_prob, impl_->mid_ev, kMidEvScale);
-    load_q8("low.q8", kLowerStates, impl_->low_prob, impl_->low_ev, kLowEvScale);
+    load_q8("mid.q8", kMiddleStates, impl_->mid_prob, impl_->mid_ev);
+    load_q8("low.q8", kLowerStates, impl_->low_prob, impl_->low_ev);
 
     {
         std::ifstream f(dir + sep + "patches.bin", std::ios::binary);
@@ -248,14 +305,20 @@ DistilledDpBackend::~DistilledDpBackend() = default;
 
 size_t DistilledDpBackend::resident_bytes() const { return impl_->bytes; }
 
+void DistilledDpBackend::set_curve_cache_capacity(size_t capacity) {
+    std::lock_guard<std::mutex> lock(impl_->curve_mutex);
+    impl_->curve_capacity = capacity;
+    impl_->t1_curves.clear();
+    impl_->t4_curves.clear();
+}
+
 float DistilledDpBackend::upper_prob(Variant v, const int8_t Sc[6], int T, int R) const {
     const int t = std::clamp(T, 0, kNumTurns - 1);
     const int r = std::max(std::clamp(R, 0, 100), 1);
     const int sc = encode_upper(Sc);
     const int vi = static_cast<int>(v);
 
-    torch::Tensor curve = impl_->t1_forward_curve(t, vi, sc);
-    float pred = curve[0][r - 1].item<float>();
+    float pred = impl_->t1_point(t, vi, sc, r);
 
     const uint32_t key = ((static_cast<uint32_t>(t) * kNumVariants + vi) * kUpperStates + sc)
                             * kT1Out + (r - 1);
@@ -272,10 +335,7 @@ float DistilledDpBackend::upper_ev(Variant v, const int8_t Sc[6], int T, int cur
     const int sc = encode_upper(Sc);
     const int vi = static_cast<int>(v);
 
-    torch::Tensor fut, mask;
-    impl_->t4_forward_curves(t, vi, sc, fut, mask);
-    const float fut_s = fut[0][s].item<float>();
-    const float mask_s = mask[0][s].item<float>();
+    const auto [fut_s, mask_s] = impl_->t4_point(t, vi, sc, s);
     float pred = (mask_s > 0.5f)
         ? std::min(kT4ValMax, fut_s * kT4ValMax + static_cast<float>(s))
         : kNegInf;
@@ -294,26 +354,26 @@ float DistilledDpBackend::middle_prob(Variant v, const int8_t Sc[3], int T) cons
     const int t = std::clamp(T, 0, kNumTurns - 1);
     const int sc = encode_middle(Sc[0], Sc[1], Sc[2]);
     const size_t idx = (static_cast<size_t>(t) * kNumVariants + static_cast<int>(v)) * kMiddleStates + sc;
-    return impl_->mid_prob[idx];
+    return q8_prob(impl_->mid_prob[idx]);
 }
 
 float DistilledDpBackend::middle_ev(Variant v, const int8_t Sc[3], int T) const {
     const int t = std::clamp(T, 0, kNumTurns - 1);
     const int sc = encode_middle(Sc[0], Sc[1], Sc[2]);
     const size_t idx = (static_cast<size_t>(t) * kNumVariants + static_cast<int>(v)) * kMiddleStates + sc;
-    return impl_->mid_ev[idx];
+    return q8_ev(impl_->mid_ev[idx], kMidEvScale);
 }
 
 float DistilledDpBackend::lower_prob(Variant v, const int8_t Sc[5], int T) const {
     const int t = std::clamp(T, 0, kNumTurns - 1);
     const int sc = encode_lower(Sc);
     const size_t idx = (static_cast<size_t>(t) * kNumVariants + static_cast<int>(v)) * kLowerStates + sc;
-    return impl_->low_prob[idx];
+    return q8_prob(impl_->low_prob[idx]);
 }
 
 float DistilledDpBackend::lower_ev(Variant v, const int8_t Sc[5], int T) const {
     const int t = std::clamp(T, 0, kNumTurns - 1);
     const int sc = encode_lower(Sc);
     const size_t idx = (static_cast<size_t>(t) * kNumVariants + static_cast<int>(v)) * kLowerStates + sc;
-    return impl_->low_ev[idx];
+    return q8_ev(impl_->low_ev[idx], kLowEvScale);
 }

@@ -1,0 +1,34 @@
+# Proposed /home/debian/yams-ai/docker-compose.yml for the proyams.com VPS:
+# both pools from ONE ai_server process (VARIANT=both) instead of two containers.
+#
+# Same external contract as the previous two-service file: ports 50051 / 50052
+# bound to 127.0.0.1, heartbeats to the backend (pm2 "proyams", port 18300) with
+# advertise addresses 127.0.0.1:50051 / :50052 (instance ids default to those,
+# so the backend sees the same two instances).
+#
+# Distilled DP (this box has 3.7 GB RAM, far too little for real mode's 3.2 GB
+# table) with the exact curve cache: ~2-6 ms/decision p50 vs 0.4-1 s before,
+# identical decisions; one process ~260 MB vs ~350 MB for the two old ones.
+# 2v2 serves the Group P model (best-v3) when it is baked into the image.
+#
+# `docker compose up -d` with this file removes nothing by itself; the old
+# yams-1v1 / yams-2v2 containers become orphans — use `up -d --remove-orphans`.
+
+services:
+  yams-ai:
+    image: yams-ai:cpu
+    environment:
+      VARIANT: "both"
+      PORT_1V1: "50051"
+      PORT_2V2: "50052"
+      DP_MODE: "distilled"
+      DEVICE: "cpu"
+      BACKEND_URL: "http://host.docker.internal:18300"
+      ADVERTISE_ADDR_1V1: "127.0.0.1:50051"
+      ADVERTISE_ADDR_2V2: "127.0.0.1:50052"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:50051:50051"
+      - "127.0.0.1:50052:50052"
+    restart: unless-stopped

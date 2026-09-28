@@ -100,6 +100,20 @@ ssh ovhvps 'cd /home/debian/yams-ai && docker compose up -d'
 Running containers keep their existing image until `compose up -d`, so the
 transfer itself causes no service impact — safe to do ahead of a restart window.
 
+### 3.4b Switching to the single-process layout (2026-09-28)
+
+`deploy/docker-compose.vps.yml` replaces the two services with one (`VARIANT=both`: 1v1 and 2v2
+from one `ai_server` process, same ports/advertise addresses/instance ids). Copy it over the VPS file
+(keep a backup) and recreate, removing the old containers:
+
+```bash
+ssh ovhvps 'cp /home/debian/yams-ai/docker-compose.yml /home/debian/yams-ai/docker-compose.yml.two-services'
+scp deploy/docker-compose.vps.yml ovhvps:/home/debian/yams-ai/docker-compose.yml
+ssh ovhvps 'cd /home/debian/yams-ai && docker compose up -d --remove-orphans'
+```
+
+Rollback of the layout: restore `docker-compose.yml.two-services` and `up -d --remove-orphans`.
+
 ### 3.5 Rollback
 
 ```bash

@@ -21,7 +21,9 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <stdexcept>
 #include <thread>
+#include <vector>
 
 #include <grpcpp/grpcpp.h>
 #include <torch/torch.h>
@@ -69,6 +71,17 @@ struct ServerArgs {
     // 3x this) expires. See heartbeat_sender.h.
     int         heartbeat_interval_ms = 300000;  // 5 min
     int         heartbeat_retry_base_ms = 15000; // first retry after a failure
+    // Distilled mode: exact memoisation of the upper-section MLP curves
+    // (bit-identical decisions; ~84x faster per decision in 1v1). Curves per
+    // table, ~1.25 KB per cached t1+t4 pair; 0 disables.
+    size_t      dp_curve_cache = 4096;
+
+    // --variant both: serve 1v1 and 2v2 from ONE process (shared libtorch
+    // runtime, solver tables and DP backend), each on its own port with its
+    // own checkpoint, advertise address, instance id and heartbeat -- the
+    // same external contract as two single-variant processes.
+    struct PerVariant { std::string checkpoint, advertise_addr, instance_id; int port = 0; };
+    PerVariant v1v1, v2v2;
 };
 
 ServerArgs parse_args(int argc, char** argv) {
@@ -83,11 +96,20 @@ ServerArgs parse_args(int argc, char** argv) {
         else if (arg == "--dp-mode")                args.dp_mode = next();
         else if (arg == "--dp-real-cache")          args.dp_real_cache = next();
         else if (arg == "--dp-distilled-artifacts") args.dp_distilled_artifacts = next();
+        else if (arg == "--dp-curve-cache")         args.dp_curve_cache = std::stoull(next());
         else if (arg == "--backend-url")            args.backend_url = next();
         else if (arg == "--instance-id")            args.instance_id = next();
         else if (arg == "--advertise-addr")         args.advertise_addr = next();
         else if (arg == "--heartbeat-interval-ms")  args.heartbeat_interval_ms = std::stoi(next());
         else if (arg == "--heartbeat-retry-base-ms") args.heartbeat_retry_base_ms = std::stoi(next());
+        else if (arg == "--port-1v1")               args.v1v1.port = std::stoi(next());
+        else if (arg == "--port-2v2")               args.v2v2.port = std::stoi(next());
+        else if (arg == "--checkpoint-1v1")         args.v1v1.checkpoint = next();
+        else if (arg == "--checkpoint-2v2")         args.v2v2.checkpoint = next();
+        else if (arg == "--advertise-addr-1v1")     args.v1v1.advertise_addr = next();
+        else if (arg == "--advertise-addr-2v2")     args.v2v2.advertise_addr = next();
+        else if (arg == "--instance-id-1v1")        args.v1v1.instance_id = next();
+        else if (arg == "--instance-id-2v2")        args.v2v2.instance_id = next();
         else {
             std::cerr << "Unknown argument: " << arg << "\n";
             std::exit(1);
@@ -113,10 +135,12 @@ PrecomputedTables build_tables(const ServerArgs& args, torch::Device device) {
         ::setenv("PRO_YAMS_NO_DP", "1", 1);
         init_precomputed_tables(tables);
         ::unsetenv("PRO_YAMS_NO_DP");
-        tables.dp_tables.distilled =
-            std::make_unique<DistilledDpBackend>(args.dp_distilled_artifacts, device);
+        auto backend = std::make_unique<DistilledDpBackend>(args.dp_distilled_artifacts, device);
+        backend->set_curve_cache_capacity(args.dp_curve_cache);
+        tables.dp_tables.distilled = std::move(backend);
         std::cout << "DP mode: distilled (" << args.dp_distilled_artifacts
-                  << ", device=" << (device.is_cuda() ? "cuda" : "cpu") << ")\n";
+                  << ", device=" << (device.is_cuda() ? "cuda" : "cpu")
+                  << ", curve cache " << args.dp_curve_cache << ")\n";
     } else if (args.dp_mode == "real") {
         ::unsetenv("PRO_YAMS_NO_DP");
         ::setenv("DP_TABLES_CACHE", args.dp_real_cache.c_str(), 1);
@@ -130,69 +154,46 @@ PrecomputedTables build_tables(const ServerArgs& args, torch::Device device) {
     return tables;
 }
 
-template <typename Traits>
-int run_variant(const ServerArgs& args) {
-    torch::Device device = select_device(args.device);
-    std::cout << "Device: " << (device.is_cuda() ? "cuda" : "cpu") << "\n";
-
-    set_game_rules({/*yams_first_roll_bonus=*/true});
-
-    std::cout << "Building solver tables...\n";
-    PrecomputedTables tables = build_tables(args, device);
-
-    if (args.checkpoint.empty()) {
-        std::cerr << "Error: --checkpoint is required\n";
-        return 1;
-    }
-
+// One variant's live service: model, engine, gRPC server and heartbeat.
+struct VariantService {
+    std::string variant, address;
     std::shared_ptr<ProYamsNet> model;
-    try {
-        ModelConfig model_cfg = ModelTrainer::config_from_checkpoint(args.checkpoint);
-        // Fail loudly on a variant mismatch rather than trust the filename
-        // (16_ai_inference_server.md §4.3).
-        const int expected_game_variant =
-            (Traits::kNumPlayers == 4) ? kGameVariant2v2 : kGameVariant1v1;
-        if (model_cfg.game_variant != expected_game_variant) {
-            std::cerr << "Error: checkpoint game_variant (" << model_cfg.game_variant
-                      << ") does not match --variant " << args.variant << "\n";
-            return 1;
-        }
-        ModelTrainer trainer(model_cfg, device);
-        trainer.load_weights(args.checkpoint);
-        model = trainer.clone_for_inference(device);
-        model->to(device);
-        model->eval();
-        std::cout << "Loaded model from: " << args.checkpoint
-                  << " (input_size=" << model_cfg.input_size << ")\n";
-    } catch (const std::exception& e) {
-        std::cerr << "Error: failed to load checkpoint: " << e.what() << "\n";
-        return 1;
-    }
+    std::unique_ptr<InferenceEngine> engine;
+    std::unique_ptr<grpc::Service> service;
+    std::unique_ptr<grpc::Server> server;
+    std::unique_ptr<HeartbeatSender> heartbeat;
+};
 
-    InferenceEngine engine(model, device);
-    YamsAIServiceImpl<Traits> service(tables, engine);
+template <typename Traits>
+std::unique_ptr<VariantService> start_variant(const ServerArgs& args, const std::string& variant,
+                                              const ServerArgs::PerVariant& spec,
+                                              const PrecomputedTables& tables, torch::Device device) {
+    auto vs = std::make_unique<VariantService>();
+    vs->variant = variant;
+    if (spec.checkpoint.empty()) throw std::runtime_error("no checkpoint for " + variant);
+    ModelConfig model_cfg = ModelTrainer::config_from_checkpoint(spec.checkpoint);
+    // Fail loudly on a variant mismatch rather than trust the filename
+    // (16_ai_inference_server.md §4.3).
+    const int expected_game_variant = (Traits::kNumPlayers == 4) ? kGameVariant2v2 : kGameVariant1v1;
+    if (model_cfg.game_variant != expected_game_variant)
+        throw std::runtime_error("checkpoint game_variant (" + std::to_string(model_cfg.game_variant) +
+                                 ") does not match variant " + variant);
+    ModelTrainer trainer(model_cfg, device);
+    trainer.load_weights(spec.checkpoint);
+    vs->model = trainer.clone_for_inference(device);
+    vs->model->to(device);
+    vs->model->eval();
+    std::cout << "[" << variant << "] loaded model from: " << spec.checkpoint
+              << " (input_size=" << model_cfg.input_size << ")\n";
 
+    vs->engine = std::make_unique<InferenceEngine>(vs->model, device);
+    vs->service = std::make_unique<YamsAIServiceImpl<Traits>>(tables, *vs->engine);
     grpc::ServerBuilder builder;
-    std::string address = "0.0.0.0:" + std::to_string(args.port);
-    builder.AddListeningPort(address, grpc::InsecureServerCredentials());
-    builder.RegisterService(&service);
-    std::unique_ptr<grpc::Server> server(builder.BuildAndStart());
-    if (!server) {
-        std::cerr << "Error: failed to start gRPC server on " << address << "\n";
-        return 1;
-    }
-
-    std::signal(SIGINT, signal_handler);
-    std::signal(SIGTERM, signal_handler);
-
-    // Polls the flag from a normal thread and calls Shutdown() there --
-    // never from the signal handler itself (see signal_handler's comment).
-    std::thread shutdown_watcher([&server]() {
-        while (!g_shutdown.load(std::memory_order_relaxed)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
-        server->Shutdown();
-    });
+    vs->address = "0.0.0.0:" + std::to_string(spec.port);
+    builder.AddListeningPort(vs->address, grpc::InsecureServerCredentials());
+    builder.RegisterService(vs->service.get());
+    vs->server = builder.BuildAndStart();
+    if (!vs->server) throw std::runtime_error("failed to start gRPC server on " + vs->address);
 
     // T64: optional heartbeat to the pro-yams backend's live-pool registry
     // (T63). Only starts a thread if --backend-url was given; started here
@@ -200,28 +201,58 @@ int run_variant(const ServerArgs& args) {
     // isn't actually serving yet.
     HeartbeatConfig hb_config;
     hb_config.backend_url = args.backend_url;
-    hb_config.variant = args.variant;
+    hb_config.variant = variant;
     hb_config.dp_mode = args.dp_mode;
     hb_config.device = device.is_cuda() ? "cuda" : "cpu";
     hb_config.interval_ms = args.heartbeat_interval_ms;
     hb_config.retry_base_ms = args.heartbeat_retry_base_ms;
     hb_config.advertise_addr =
-        args.advertise_addr.empty() ? ("127.0.0.1:" + std::to_string(args.port)) : args.advertise_addr;
-    hb_config.instance_id = args.instance_id.empty() ? hb_config.advertise_addr : args.instance_id;
-    HeartbeatSender heartbeat(hb_config);
-    heartbeat.start();
+        spec.advertise_addr.empty() ? ("127.0.0.1:" + std::to_string(spec.port)) : spec.advertise_addr;
+    hb_config.instance_id = spec.instance_id.empty() ? hb_config.advertise_addr : spec.instance_id;
+    vs->heartbeat = std::make_unique<HeartbeatSender>(hb_config);
+    vs->heartbeat->start();
     if (!args.backend_url.empty()) {
-        std::cout << "Heartbeat: registering with " << args.backend_url << "/v1/ai/heartbeat every "
-                  << (args.heartbeat_interval_ms / 1000) << "s as instance \"" << hb_config.instance_id
-                  << "\" (advertise " << hb_config.advertise_addr << ")\n";
+        std::cout << "[" << variant << "] heartbeat: registering with " << args.backend_url
+                  << "/v1/ai/heartbeat every " << (args.heartbeat_interval_ms / 1000) << "s as instance \""
+                  << hb_config.instance_id << "\" (advertise " << hb_config.advertise_addr << ")\n";
+    }
+    std::cout << "YamsAI server (" << variant << ") listening on " << vs->address
+              << " (dp-mode=" << args.dp_mode << ")\n";
+    return vs;
+}
+
+// Serves the requested variants from one process: solver tables and the DP
+// backend are built once and shared by every variant's service.
+int run(const ServerArgs& args, bool serve_1v1, bool serve_2v2) {
+    torch::Device device = select_device(args.device);
+    std::cout << "Device: " << (device.is_cuda() ? "cuda" : "cpu") << "\n";
+    set_game_rules({/*yams_first_roll_bonus=*/true});
+    std::cout << "Building solver tables...\n";
+    PrecomputedTables tables = build_tables(args, device);
+
+    std::vector<std::unique_ptr<VariantService>> services;
+    try {
+        if (serve_1v1) services.push_back(start_variant<Yams1v1>(args, "1v1", args.v1v1, tables, device));
+        if (serve_2v2) services.push_back(start_variant<Yams2v2>(args, "2v2", args.v2v2, tables, device));
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << "\n";
+        for (auto& vs : services) { vs->heartbeat->stop(); vs->server->Shutdown(); }
+        return 1;
     }
 
-    std::cout << "YamsAI server (" << args.variant << ") listening on " << address
-              << " (dp-mode=" << args.dp_mode << ")\n";
+    std::signal(SIGINT, signal_handler);
+    std::signal(SIGTERM, signal_handler);
+    // Polls the flag from a normal thread and calls Shutdown() there --
+    // never from the signal handler itself (see signal_handler's comment).
+    std::thread shutdown_watcher([&services]() {
+        while (!g_shutdown.load(std::memory_order_relaxed))
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        for (auto& vs : services) vs->server->Shutdown();
+    });
     std::cout << "Press Ctrl+C to stop.\n";
-    server->Wait();
+    for (auto& vs : services) vs->server->Wait();
     g_shutdown.store(true, std::memory_order_relaxed);  // in case Wait() returned another way
-    heartbeat.stop();
+    for (auto& vs : services) vs->heartbeat->stop();
     shutdown_watcher.join();
     return 0;
 }
@@ -233,13 +264,27 @@ int main(int argc, char** argv) {
     at::set_num_interop_threads(1);
 
     ServerArgs args = parse_args(argc, argv);
-    if (args.checkpoint.empty()) {
-        args.checkpoint = "/home/sorin/pro-yams/models/weights/" + args.variant + "/best";
+    auto default_ckpt = [](const std::string& v) {
+        return "/home/sorin/pro-yams/models/weights/" + v + "/best";
+    };
+    if (args.variant == "both") {
+        if (args.v1v1.port == 0 || args.v2v2.port == 0) {
+            std::cerr << "--variant both needs --port-1v1 and --port-2v2\n";
+            return 1;
+        }
+        if (args.v1v1.checkpoint.empty()) args.v1v1.checkpoint = default_ckpt("1v1");
+        if (args.v2v2.checkpoint.empty()) args.v2v2.checkpoint = default_ckpt("2v2");
+        return run(args, true, true);
     }
-
-    if (args.variant == "2v2") return run_variant<Yams2v2>(args);
-    if (args.variant == "1v1") return run_variant<Yams1v1>(args);
-
-    std::cerr << "Unknown --variant: " << args.variant << " (expected 1v1|2v2)\n";
-    return 1;
+    if (args.variant != "1v1" && args.variant != "2v2") {
+        std::cerr << "Unknown --variant: " << args.variant << " (expected 1v1|2v2|both)\n";
+        return 1;
+    }
+    // Single-variant flags map onto that variant's spec (unchanged CLI).
+    ServerArgs::PerVariant& spec = args.variant == "1v1" ? args.v1v1 : args.v2v2;
+    spec.port = args.port;
+    spec.checkpoint = args.checkpoint.empty() ? default_ckpt(args.variant) : args.checkpoint;
+    spec.advertise_addr = args.advertise_addr;
+    spec.instance_id = args.instance_id;
+    return run(args, args.variant == "1v1", args.variant == "2v2");
 }
