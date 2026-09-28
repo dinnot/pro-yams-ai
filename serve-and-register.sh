@@ -39,11 +39,15 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 AI_DIR="$HOME/pro_yams_ai"
 AI_BIN="$AI_DIR/build/src/ai_server/ai_server"
-# 1v1 serves a V4-tensor model (dense-DP-only features), which needs a server
-# built with -DPRO_YAMS_DP_DUEL_EXPERIMENT=ON. Only this GPU/real-DP instance
-# can run it; best.model (VPS fallback + offline export) stays V1.
-AI_BIN_1V1="$AI_DIR/build-serve-v4/src/ai_server/ai_server"
-CHECKPOINT_1V1="$HOME/pro-yams/models/weights/1v1/best-v4-dense"
+# Both variants serve Group P models (SS/LS poison-risk inputs): 1v1 tensor V6
+# (dense-DP-only V3/V4 features + Group P) and 2v2 tensor V3. They need a server
+# built with -DPRO_YAMS_POISON_1V1_EXPERIMENT=ON from the current source
+# (build-serve-v6). Only this GPU/real-DP instance runs them; best.model (VPS
+# fallback + offline export) stays on the older layouts.
+AI_BIN_1V1="$AI_DIR/build-serve-v6/src/ai_server/ai_server"
+CHECKPOINT_1V1="$HOME/pro-yams/models/weights/1v1/best-v6-dense"
+AI_BIN_2V2="$AI_DIR/build-serve-v6/src/ai_server/ai_server"
+CHECKPOINT_2V2="$HOME/pro-yams/models/weights/2v2/best-v3"
 SSH_HOST="ovhvps"
 
 # The pro-yams backend's own listen port on the VPS (nginx proxies :443 to it).
@@ -97,17 +101,19 @@ trap cleanup EXIT INT TERM
 # ---------------------------------------------------------------------------
 # Preflight
 # ---------------------------------------------------------------------------
-for bin in "$AI_BIN" "$AI_BIN_1V1"; do
+for bin in "$AI_BIN_1V1" "$AI_BIN_2V2"; do
   if [[ ! -x "$bin" ]]; then
     echo "[fleet] ai_server binary not found/executable at: $bin" >&2
     echo "[fleet] Build it first (see pro_yams_ai build docs)." >&2
     exit 1
   fi
 done
-if [[ ! -f "$CHECKPOINT_1V1.model" ]]; then
-  echo "[fleet] 1v1 checkpoint not found: $CHECKPOINT_1V1.model" >&2
-  exit 1
-fi
+for ckpt in "$CHECKPOINT_1V1" "$CHECKPOINT_2V2"; do
+  if [[ ! -f "$ckpt.model" ]]; then
+    echo "[fleet] checkpoint not found: $ckpt.model" >&2
+    exit 1
+  fi
+done
 
 for p in "$PORT_1V1" "$PORT_2V2"; do
   if ss -tln 2>/dev/null | grep -q ":$p "; then
@@ -178,7 +184,8 @@ pids+=($!)
 # 2v2 server
 # ---------------------------------------------------------------------------
 echo "[fleet] Starting 2v2 AI server on :$PORT_2V2 (real DP; advertising 127.0.0.1:$RPORT_2V2 as '$INSTANCE_2V2')..."
-"$AI_BIN" --variant 2v2 --port "$PORT_2V2" \
+"$AI_BIN_2V2" --variant 2v2 --port "$PORT_2V2" \
+  --checkpoint "$CHECKPOINT_2V2" \
   --backend-url "$BACKEND_URL" \
   --advertise-addr "127.0.0.1:$RPORT_2V2" \
   --instance-id "$INSTANCE_2V2" &
