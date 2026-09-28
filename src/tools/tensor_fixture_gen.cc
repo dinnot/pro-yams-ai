@@ -48,6 +48,12 @@
 #include "solver/precomputed_tables.h"
 #include "solver/solver.h"
 
+#ifdef FIXTURE_DISTILLED
+#include <cstdlib>
+#include <torch/torch.h>
+#include "solver/dp_tables_distilled.h"
+#endif
+
 using json = nlohmann::ordered_json;
 namespace fs = std::filesystem;
 
@@ -213,6 +219,7 @@ int main(int argc, char** argv) {
     int sample_stride = 6;
     std::string variant = "both";
     fs::path out = "tensor-fixture-out";
+    std::string dp_distilled;   // FIXTURE_DISTILLED build only: distilled bundle dir
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -223,6 +230,9 @@ int main(int argc, char** argv) {
         else if (a == "--sample-stride") sample_stride = std::stoi(next());
         else if (a == "--variant") variant = next();
         else if (a == "--out") out = next();
+#ifdef FIXTURE_DISTILLED
+        else if (a == "--dp-distilled") dp_distilled = next();
+#endif
         else if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
         else { std::cerr << "unknown arg: " << a << "\n"; usage(argv[0]); return 1; }
     }
@@ -232,7 +242,20 @@ int main(int argc, char** argv) {
     set_game_rules(rules);
 
     PrecomputedTables tables;
+#ifdef FIXTURE_DISTILLED
+    // Same distilled DP the VPS server / offline player use, so the TS port's
+    // DP groups can be checked exactly rather than against the real tables.
+    if (!dp_distilled.empty()) ::setenv("PRO_YAMS_NO_DP", "1", 1);
+#endif
     init_precomputed_tables(tables);
+#ifdef FIXTURE_DISTILLED
+    if (!dp_distilled.empty()) {
+        auto backend = std::make_unique<DistilledDpBackend>(dp_distilled, torch::Device(torch::kCPU));
+        backend->set_curve_cache_capacity(4096);
+        tables.dp_tables.distilled = std::move(backend);
+        std::cout << "DP: distilled bundle " << dp_distilled << "\n";
+    }
+#endif
     g_tables = &tables;
 
     if (variant == "both" || variant == "1v1")

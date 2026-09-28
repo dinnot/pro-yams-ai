@@ -41,6 +41,14 @@ public:
     float lower_prob (Variant v, const int8_t Sc[5], int T) const override;
     float lower_ev   (Variant v, const int8_t Sc[5], int T) const override;
 
+    // Section variances from the optional variance artifacts (t5.dpml,
+    // t5_patches.bin, var.q8 -- pro-yams tools/dp-distill/distill_var.py),
+    // loaded when present in the artifacts directory.
+    bool  supports_variance() const override;
+    float upper_var (Variant v, const int8_t Sc[6], int T, int current_sum) const override;
+    float middle_var(Variant v, const int8_t Sc[3], int T) const override;
+    float lower_var (Variant v, const int8_t Sc[5], int T) const override;
+
     // Total bytes of the loaded artifacts (weights + patches + quantized
     // tables), for memory-footprint reporting. Does NOT include transient
     // per-query tensor allocations.

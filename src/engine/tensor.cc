@@ -243,8 +243,10 @@ static void compute_pc_data(const BoardStateT<Traits>& board,
     const bool dp_ready = !dp.dp_t1.empty() || dp.distilled != nullptr;
 #ifdef PRO_YAMS_DP_RISK_EXPERIMENT
     if constexpr (std::is_same_v<Traits, Yams1v1>) {
-        if (dp_ready && (dp.distilled || dp.dp_t5.empty()))
-            throw std::runtime_error("V3 risk inputs require dense DP second moments");
+        const bool distilled_var = dp.distilled && dp.distilled->supports_variance();
+        if (dp_ready && !distilled_var && (dp.distilled || dp.dp_t5.empty()))
+            throw std::runtime_error("V3 risk inputs require DP second moments "
+                                     "(dense dp_t5, or the distilled variance artifacts)");
     }
 #endif
     static const int kUpperTargets[5] = {60, 70, 80, 90, 100};
@@ -356,12 +358,22 @@ static void compute_pc_data(const BoardStateT<Traits>& board,
             float ev_low = get_lower_ev  (dp, v, Sc_L, TL);
 #ifdef PRO_YAMS_DP_RISK_EXPERIMENT
             if constexpr (std::is_same_v<Traits, Yams1v1>) {
-                const float eu_sq = get_upper_ev_sq(dp, v, Sc_U, TU, cur_upper);
-                const float em_sq = get_middle_ev_sq(dp, v, Sc_M, TM);
-                const float el_sq = get_lower_ev_sq(dp, v, Sc_L, TL);
-                const float vu = eu > -1e10f ? std::max(0.0f, eu_sq-eu*eu) : 0;
-                const float vm = ev_mid > -1e10f ? std::max(0.0f, em_sq-ev_mid*ev_mid) : 0;
-                const float vl = ev_low > -1e10f ? std::max(0.0f, el_sq-ev_low*ev_low) : 0;
+                float vu, vm, vl;
+                if (dp.distilled && dp.distilled->supports_variance()) {
+                    // Distilled: the bundle ships the variances themselves
+                    // (E[X^2]-E[X]^2 on two approximations would amplify errors).
+                    vu = eu > -1e10f ? dp.distilled->upper_var(v, Sc_U, TU, cur_upper) : 0;
+                    vm = ev_mid > -1e10f ? dp.distilled->middle_var(v, Sc_M, TM) : 0;
+                    vl = ev_low > -1e10f ? dp.distilled->lower_var(v, Sc_L, TL) : 0;
+                } else {
+                    // Dense: unchanged expressions (trained models' inputs).
+                    const float eu_sq = get_upper_ev_sq(dp, v, Sc_U, TU, cur_upper);
+                    const float em_sq = get_middle_ev_sq(dp, v, Sc_M, TM);
+                    const float el_sq = get_lower_ev_sq(dp, v, Sc_L, TL);
+                    vu = eu > -1e10f ? std::max(0.0f, eu_sq-eu*eu) : 0;
+                    vm = ev_mid > -1e10f ? std::max(0.0f, em_sq-ev_mid*ev_mid) : 0;
+                    vl = ev_low > -1e10f ? std::max(0.0f, el_sq-ev_low*ev_low) : 0;
+                }
                 d.risk_mu[ti] = eu+ev_mid+ev_low;
                 d.risk_var[ti] = vu+vm+vl;
             }

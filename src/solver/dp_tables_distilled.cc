@@ -20,6 +20,7 @@ constexpr int kMiddleStates = 1690;
 constexpr int kLowerStates  = 17640;
 constexpr int kT1Out        = 100;   // curve slots R=1..100
 constexpr int kT4Out        = 106;   // curve slots S=0..105
+constexpr float kT5SdMax    = 260.0f; // t5 sigma scale (distill_var.py SD_MAX)
 constexpr float kT4ValMax   = 605.0f;
 constexpr float kNegInf     = -1.0e30f;  // matches dp_tables_compute.cc's kNegInf
 constexpr float kMidEvScale = 61.0f;
@@ -164,6 +165,44 @@ struct DistilledDpBackend::Impl {
 
     size_t bytes = 0;
 
+    // Optional variance artifacts (t5 sigma curve, its patches, mid/low sigma q8).
+    bool has_var = false;
+    std::vector<LinearLayer> t5_layers;  // size 5: body x4 + head (sigmoid)
+    std::vector<uint32_t> t5_patch_keys;
+    std::vector<uint16_t> t5_patch_vals;
+    std::vector<uint8_t> mid_sd, low_sd;
+    float mid_sd_scale = 0.0f, low_sd_scale = 0.0f;
+    mutable std::unordered_map<uint32_t, std::vector<float>> t5_curves;          // kT4Out
+
+    torch::Tensor t5_forward_curve(int t, int v, int sc) const {
+        float feat[kFeatDim];
+        build_upper_features(t, v, sc, feat);
+        torch::NoGradGuard ng;
+        torch::Tensor h = torch::from_blob(feat, {1, kFeatDim}, torch::kFloat32).clone().to(device);
+        for (int i = 0; i < 4; ++i)
+            h = torch::gelu(torch::linear(h, t5_layers[i].weight, t5_layers[i].bias));
+        return torch::sigmoid(torch::linear(h, t5_layers[4].weight, t5_layers[4].bias))
+            .to(torch::kCPU).contiguous();
+    }
+
+    // t5 sigma-curve output (before the kT5SdMax scale) at s, via the cache.
+    float t5_point(int t, int v, int sc, int s) const {
+        if (curve_capacity == 0) return t5_forward_curve(t, v, sc)[0][s].item<float>();
+        const uint32_t key = curve_key(t, v, sc);
+        {
+            std::lock_guard<std::mutex> lock(curve_mutex);
+            auto it = t5_curves.find(key);
+            if (it != t5_curves.end()) return it->second[s];
+        }
+        torch::Tensor curve = t5_forward_curve(t, v, sc);
+        std::vector<float> values(curve.data_ptr<float>(), curve.data_ptr<float>() + kT4Out);
+        const float out = values[s];
+        std::lock_guard<std::mutex> lock(curve_mutex);
+        if (t5_curves.size() >= curve_capacity) t5_curves.clear();
+        t5_curves.emplace(key, std::move(values));
+        return out;
+    }
+
     // Curve caches (see set_curve_cache_capacity). Keyed by (t, v, sc).
     size_t curve_capacity = 0;
     mutable std::mutex curve_mutex;
@@ -299,6 +338,82 @@ DistilledDpBackend::DistilledDpBackend(const std::string& artifacts_dir, torch::
 
         impl_->bytes += n8 * 5 + n16 * 6;
     }
+
+    // Optional variance artifacts: all three or none.
+    const std::string t5_path = dir + sep + "t5.dpml";
+    if (std::ifstream(t5_path).good()) {
+        impl_->t5_layers = read_dpml(t5_path, device, /*kind=*/3, /*n_linear=*/5, &impl_->bytes);
+        {
+            std::ifstream f(dir + sep + "t5_patches.bin", std::ios::binary);
+            if (!f) throw std::runtime_error("t5_patches.bin: cannot open (t5.dpml present)");
+            uint32_t magic = 0, n = 0;
+            f.read(reinterpret_cast<char*>(&magic), 4);
+            f.read(reinterpret_cast<char*>(&n), 4);
+            if (!f || magic != kDpmlMagic) throw std::runtime_error("t5_patches.bin: bad header");
+            impl_->t5_patch_keys.resize(n);
+            impl_->t5_patch_vals.resize(n);
+            f.read(reinterpret_cast<char*>(impl_->t5_patch_keys.data()), static_cast<std::streamsize>(n) * 4);
+            f.read(reinterpret_cast<char*>(impl_->t5_patch_vals.data()), static_cast<std::streamsize>(n) * 2);
+            if (!f) throw std::runtime_error("t5_patches.bin: truncated");
+            impl_->bytes += static_cast<size_t>(n) * 6;
+        }
+        {
+            std::ifstream f(dir + sep + "var.q8", std::ios::binary);
+            if (!f) throw std::runtime_error("var.q8: cannot open (t5.dpml present)");
+            uint32_t magic = 0, mid_states = 0, low_states = 0;
+            f.read(reinterpret_cast<char*>(&magic), 4);
+            f.read(reinterpret_cast<char*>(&mid_states), 4);
+            f.read(reinterpret_cast<char*>(&impl_->mid_sd_scale), 4);
+            f.read(reinterpret_cast<char*>(&low_states), 4);
+            f.read(reinterpret_cast<char*>(&impl_->low_sd_scale), 4);
+            if (!f || magic != kDpmlMagic || static_cast<int>(mid_states) != kMiddleStates ||
+                static_cast<int>(low_states) != kLowerStates)
+                throw std::runtime_error("var.q8: bad header");
+            const size_t n_mid = static_cast<size_t>(kNumTurns) * kNumVariants * kMiddleStates;
+            const size_t n_low = static_cast<size_t>(kNumTurns) * kNumVariants * kLowerStates;
+            impl_->mid_sd.resize(n_mid);
+            impl_->low_sd.resize(n_low);
+            f.read(reinterpret_cast<char*>(impl_->mid_sd.data()), static_cast<std::streamsize>(n_mid));
+            f.read(reinterpret_cast<char*>(impl_->low_sd.data()), static_cast<std::streamsize>(n_low));
+            if (!f) throw std::runtime_error("var.q8: truncated");
+            impl_->bytes += n_mid + n_low;
+        }
+        impl_->has_var = true;
+    }
+}
+
+bool DistilledDpBackend::supports_variance() const { return impl_->has_var; }
+
+float DistilledDpBackend::upper_var(Variant v, const int8_t Sc[6], int T, int current_sum) const {
+    if (!impl_->has_var) return 0.0f;
+    const int t = std::clamp(T, 0, kNumTurns - 1);
+    const int s = std::clamp(current_sum, 0, kT4Out - 1);
+    const int sc = encode_upper(Sc);
+    const int vi = static_cast<int>(v);
+    float sigma = impl_->t5_point(t, vi, sc, s) * kT5SdMax;
+    const uint32_t key = ((static_cast<uint32_t>(t) * kNumVariants + vi) * kUpperStates + sc) * kT4Out + s;
+    auto it = std::lower_bound(impl_->t5_patch_keys.begin(), impl_->t5_patch_keys.end(), key);
+    if (it != impl_->t5_patch_keys.end() && *it == key)
+        sigma = impl_->t5_patch_vals[it - impl_->t5_patch_keys.begin()] / 65534.0f * kT5SdMax;
+    return sigma * sigma;
+}
+
+float DistilledDpBackend::middle_var(Variant v, const int8_t Sc[3], int T) const {
+    if (!impl_->has_var) return 0.0f;
+    const int t = std::clamp(T, 0, kNumTurns - 1);
+    const int sc = encode_middle(Sc[0], Sc[1], Sc[2]);
+    const size_t idx = (static_cast<size_t>(t) * kNumVariants + static_cast<int>(v)) * kMiddleStates + sc;
+    const float sd = impl_->mid_sd[idx] / 255.0f * impl_->mid_sd_scale;
+    return sd * sd;
+}
+
+float DistilledDpBackend::lower_var(Variant v, const int8_t Sc[5], int T) const {
+    if (!impl_->has_var) return 0.0f;
+    const int t = std::clamp(T, 0, kNumTurns - 1);
+    const int sc = encode_lower(Sc);
+    const size_t idx = (static_cast<size_t>(t) * kNumVariants + static_cast<int>(v)) * kLowerStates + sc;
+    const float sd = impl_->low_sd[idx] / 255.0f * impl_->low_sd_scale;
+    return sd * sd;
 }
 
 DistilledDpBackend::~DistilledDpBackend() = default;
@@ -310,6 +425,7 @@ void DistilledDpBackend::set_curve_cache_capacity(size_t capacity) {
     impl_->curve_capacity = capacity;
     impl_->t1_curves.clear();
     impl_->t4_curves.clear();
+    impl_->t5_curves.clear();
 }
 
 float DistilledDpBackend::upper_prob(Variant v, const int8_t Sc[6], int T, int R) const {

@@ -158,6 +158,14 @@ struct DPDistilledBackend {
     virtual float middle_ev  (Variant v, const int8_t Sc[3], int T) const = 0;
     virtual float lower_prob (Variant v, const int8_t Sc[5], int T) const = 0;
     virtual float lower_ev   (Variant v, const int8_t Sc[5], int T) const = 0;
+
+    // Optional section variances Var(X) (not E[X^2]) for the 1v1 V3/V4 risk
+    // features. Backends without the variance artifacts keep the defaults;
+    // the tensor generator refuses those features unless supports_variance().
+    virtual bool  supports_variance() const { return false; }
+    virtual float upper_var (Variant, const int8_t[6], int, int) const { return 0.0f; }
+    virtual float middle_var(Variant, const int8_t[3], int) const { return 0.0f; }
+    virtual float lower_var (Variant, const int8_t[5], int) const { return 0.0f; }
 };
 
 struct DPTables {

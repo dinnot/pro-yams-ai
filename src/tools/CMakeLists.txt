@@ -25,6 +25,12 @@ target_include_directories(expand_mlp_1v1 PRIVATE ${CMAKE_SOURCE_DIR}/src)
 # each afterstate, using the real DP table cache as ground truth.
 add_executable(tensor_fixture_gen tensor_fixture_gen.cc)
 target_link_libraries(tensor_fixture_gen PRIVATE engine heuristic solver nlohmann_json::nlohmann_json)
+# Same generator, but able to use the distilled DP bundle (--dp-distilled DIR),
+# for exact parity checks of the TS port's DP groups.
+add_executable(tensor_fixture_gen_distilled tensor_fixture_gen.cc)
+target_compile_definitions(tensor_fixture_gen_distilled PRIVATE FIXTURE_DISTILLED)
+target_link_libraries(tensor_fixture_gen_distilled PRIVATE dp_tables_distilled engine heuristic solver nlohmann_json::nlohmann_json ${TORCH_LIBRARIES})
+target_include_directories(tensor_fixture_gen_distilled PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_include_directories(tensor_fixture_gen PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
 # onnx_export_dump — T59 (pro-yams on-device offline AI) export bridge, C++
@@ -381,3 +387,9 @@ foreach(variant 1v1 2v2)
     target_include_directories(tournament_paired_${variant} PRIVATE ${CMAKE_SOURCE_DIR}/src)
 endforeach()
 target_compile_definitions(tournament_paired_2v2 PRIVATE PAIRED_MATCH_2V2)
+
+# batch_tensor_check — generate_tensor_batch vs apply_placement + generate_tensor
+# at real mid-game positions (every afterstate request, every turn).
+add_executable(batch_tensor_check batch_tensor_check.cc)
+target_link_libraries(batch_tensor_check PRIVATE engine heuristic solver)
+target_include_directories(batch_tensor_check PRIVATE ${CMAKE_SOURCE_DIR}/src)
