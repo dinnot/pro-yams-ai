@@ -1,4 +1,5 @@
 add_executable(ai_server_tests
+    ai_service_test.cc
     request_builder_test.cc
     decision_adapter_test.cc
     heartbeat_sender_test.cc

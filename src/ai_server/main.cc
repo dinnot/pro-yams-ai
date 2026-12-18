@@ -23,6 +23,7 @@
 #include <string>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include <grpcpp/grpcpp.h>
@@ -178,6 +179,19 @@ std::unique_ptr<VariantService> start_variant(const ServerArgs& args, const std:
     if (model_cfg.game_variant != expected_game_variant)
         throw std::runtime_error("checkpoint game_variant (" + std::to_string(model_cfg.game_variant) +
                                  ") does not match variant " + variant);
+#ifdef PRO_YAMS_DP_RISK_EXPERIMENT
+    if constexpr (std::is_same_v<Traits, Yams1v1>) {
+        if (args.dp_mode == "distilled" &&
+            model_cfg.input_size > Yams1v1::kTensorSizeV2 &&
+            (!tables.dp_tables.distilled || !tables.dp_tables.distilled->supports_variance())) {
+            throw std::runtime_error(
+                "1v1 checkpoint requires V3+ DP variance features (input_size=" +
+                std::to_string(model_cfg.input_size) +
+                "), but distilled DP artifacts at '" + args.dp_distilled_artifacts +
+                "' do not support variance (missing t5.dpml / t5_patches.bin / var.q8)");
+        }
+    }
+#endif
     ModelTrainer trainer(model_cfg, device);
     trainer.load_weights(spec.checkpoint);
     vs->model = trainer.clone_for_inference(device);
