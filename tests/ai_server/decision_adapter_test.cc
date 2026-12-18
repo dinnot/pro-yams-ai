@@ -163,6 +163,39 @@ TEST_F(DecisionAdapterTest, FirstDecision2v2_NarrowerCheckpoint) {
     expect_well_formed_first_decision<Yams2v2>(Yams2v2::kTensorSizeV1);
 }
 
+template <typename Traits>
+void expect_rejects_incompatible_engine(int model_input_size) {
+    RNG rng(13);
+    GameStateT<Traits> state;
+    GameContextT<Traits> ctx;
+    init_game<Traits>(state, ctx, rng);
+
+    auto engine = make_dummy_engine<Traits>(model_input_size);
+    SolverBuffers buffers{};
+    std::vector<float> tensor_buffer(
+        static_cast<size_t>(kMaxAfterstateRequests) * Traits::kTensorSize);
+
+    SolverResult result{};
+    std::string error;
+    EXPECT_FALSE(decide_action<Traits>(state, ctx, g_tables, *engine, buffers,
+                                       tensor_buffer, result, &error));
+    EXPECT_FALSE(error.empty());
+}
+
+TEST_F(DecisionAdapterTest, RejectsWiderEngine1v1) {
+    expect_rejects_incompatible_engine<Yams1v1>(Yams1v1::kTensorSize + 16);
+}
+
+TEST_F(DecisionAdapterTest, RejectsWiderEngine2v2) {
+    expect_rejects_incompatible_engine<Yams2v2>(Yams2v2::kTensorSize + 16);
+}
+
+#ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
+TEST_F(DecisionAdapterTest, RejectsSiblingV5EngineInV6Build) {
+    expect_rejects_incompatible_engine<Yams1v1>(Yams1v1::kTensorSizeV5);
+}
+#endif
+
 TEST_F(DecisionAdapterTest, EndGameForcedScratchStillWellFormed) {
     // Play a full 1v1 game via greedy decisions to reach a forced-scratch /
     // late-game state, then confirm decide_action still returns a well-formed

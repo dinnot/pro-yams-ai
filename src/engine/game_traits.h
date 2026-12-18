@@ -54,10 +54,10 @@ struct Yams1v1 {
 #ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
     // 1v1 V6 = V4 + Group P (SS/LS poison risk, per-player × col × 7).
     static constexpr int kGroupPSize   = 7 * kNumPlayers * 6;          // 84
-    static constexpr int kTensorSizeV6 = kTensorSizeV4 + kGroupPSize;  // 1424
 #else
     static constexpr int kGroupPSize   = 0;
 #endif
+    static constexpr int kTensorSizeV6 = kTensorSizeV4 + 7 * kNumPlayers * 6;  // 1424
 #ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
     static constexpr int kTensorSize   = kTensorSizeV6;
 #elif defined(PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT)
@@ -171,6 +171,9 @@ constexpr int latest_tensor_version_for_game(int game_variant) {
 template <typename Traits>
 constexpr int tensor_size_for_version(int version) {
     if constexpr (Traits::kNumPlayers == 2) {
+        if (version == kTensorVersionV5)
+            return Traits::kTensorSize < Traits::kTensorSizeV5
+                ? Traits::kTensorSize : Traits::kTensorSizeV5;
         if (version == kTensorVersionV4)
             return Traits::kTensorSize < Traits::kTensorSizeV4
                 ? Traits::kTensorSize : Traits::kTensorSizeV4;
@@ -180,4 +183,49 @@ constexpr int tensor_size_for_version(int version) {
     }
     return (version <= kTensorVersionV1) ? Traits::kTensorSizeV1
          : (version == kTensorVersionV2) ? Traits::kTensorSizeV2 : Traits::kTensorSize;
+}
+
+/// True iff `(tensor_version, input_size)` is a valid append-only prefix of
+/// the current build's tensor layout for `Traits`. Rejects:
+///   - versions outside `[kTensorVersionV1, latest_tensor_version_for_game(...)]`
+///   - widths wider than `Traits::kTensorSize`
+///   - incompatible sibling branches off 1v1 V4 (V5 turn-flexibility in a V6
+///     Group P build, or V6 in a V5 build)
+///   - inconsistent `(tensor_version, input_size)` pairs
+template <typename Traits>
+constexpr bool is_compatible_tensor_layout(int tensor_version, int input_size) {
+    constexpr int kGameVariant = (Traits::kNumPlayers == 4) ? 2 : 1;
+    constexpr int kLatestVersion = latest_tensor_version_for_game(kGameVariant);
+    if (tensor_version < kTensorVersionV1 || tensor_version > kLatestVersion) {
+        return false;
+    }
+    if (input_size > Traits::kTensorSize) {
+        return false;
+    }
+    if constexpr (Traits::kNumPlayers == 2) {
+        // 1v1 V5 (turn flexibility) and V6 (Group P) are incompatible sibling
+        // branches off V4 — neither is a prefix of the other.
+        if (kLatestVersion == kTensorVersionV6 && tensor_version == kTensorVersionV5) {
+            return false;
+        }
+        if (kLatestVersion == kTensorVersionV5 && tensor_version == kTensorVersionV6) {
+            return false;
+        }
+    }
+    return input_size == tensor_size_for_version<Traits>(tensor_version);
+}
+
+/// True iff `input_size` matches a valid compatible ancestor layout width for
+/// `Traits` in the current build (e.g. for 1v1 V6: V1, V2, V3, V4, V6 — NOT V5;
+/// for 1v1 V5: V1, V2, V3, V4, V5; for 2v2: V1, V2, V3).
+template <typename Traits>
+constexpr bool is_compatible_input_width(int input_size) {
+    constexpr int kGameVariant = (Traits::kNumPlayers == 4) ? 2 : 1;
+    constexpr int kLatestVersion = latest_tensor_version_for_game(kGameVariant);
+    for (int v = kTensorVersionV1; v <= kLatestVersion; ++v) {
+        if (is_compatible_tensor_layout<Traits>(v, input_size)) {
+            return true;
+        }
+    }
+    return false;
 }

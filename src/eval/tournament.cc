@@ -185,21 +185,22 @@ bool TournamentManagerT<Traits>::start_tournament(
             // reads the leading columns, which are byte-identical to the
             // tensor it trained on (nn_play_turn slices to the model's own
             // input_size). Being able to mix versions is exactly what makes a
-            // cross-version round-robin possible. Only reject widths this build
-            // cannot produce: anything wider (a newer layout than this binary
-            // knows) or a width matching no known version.
-            const bool known_width =
-                cfg.input_size == Traits::kTensorSizeV1 ||
-                cfg.input_size == Traits::kTensorSizeV2 ||
-                cfg.input_size == Traits::kTensorSize;
-            if (!known_width || cfg.input_size > Traits::kTensorSize) {
-                out_error = "checkpoint '" + p.path + "' has input_size=" +
-                            std::to_string(cfg.input_size) +
+            // cross-version round-robin possible. Reject any layout this build
+            // cannot feed (wrong game variant, wider layout, inconsistent
+            // version/width, or incompatible V5/V6 sibling branch).
+            const int expected_variant =
+                (Traits::kNumPlayers == 4) ? kGameVariant2v2 : kGameVariant1v1;
+            if (cfg.game_variant != expected_variant ||
+                !is_compatible_tensor_layout<Traits>(cfg.tensor_version, cfg.input_size)) {
+                out_error = "checkpoint '" + p.path + "' has game_variant=" +
+                            std::to_string(cfg.game_variant) +
+                            ", tensor_version=" + std::to_string(cfg.tensor_version) +
+                            ", input_size=" + std::to_string(cfg.input_size) +
                             " which is not a tensor layout this build can feed"
-                            " (current is " + std::to_string(Traits::kTensorSize) +
-                            "; older " + std::to_string(Traits::kTensorSizeV1) +
-                            "/" + std::to_string(Traits::kTensorSizeV2) +
-                            " are accepted via prefix slicing).";
+                            " (expected game_variant=" + std::to_string(expected_variant) +
+                            ", latest tensor_version=" +
+                            std::to_string(latest_tensor_version_for_game(expected_variant)) +
+                            ", kTensorSize=" + std::to_string(Traits::kTensorSize) + ").";
                 return false;
             }
             ModelTrainer trainer(cfg, device_);

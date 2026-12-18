@@ -68,3 +68,110 @@ TEST(GameTraits2v2, AreTeammates_SymmetricAcrossAllPairs) {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Tensor layout compatibility helpers
+// ---------------------------------------------------------------------------
+TEST(GameTraitsTensorLayout, TensorSizeForVersion1v1) {
+    EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionV1), Yams1v1::kTensorSizeV1);
+    EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionV2), Yams1v1::kTensorSizeV2);
+    EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionLatest), Yams1v1::kTensorSize);
+#ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
+    EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionV3), Yams1v1::kTensorSizeV3);
+    EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionV4), Yams1v1::kTensorSizeV4);
+    EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionV5), Yams1v1::kTensorSizeV5);
+    EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionV6), Yams1v1::kTensorSizeV6);
+#elif defined(PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT)
+    EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionV3), Yams1v1::kTensorSizeV3);
+    EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionV4), Yams1v1::kTensorSizeV4);
+    EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionV5), Yams1v1::kTensorSizeV5);
+#endif
+}
+
+TEST(GameTraitsTensorLayout, CompatibleTensorLayout1v1) {
+    // V1 and V2 are valid ancestors in every build.
+    EXPECT_TRUE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV1, Yams1v1::kTensorSizeV1));
+    EXPECT_TRUE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV2, Yams1v1::kTensorSizeV2));
+    EXPECT_TRUE(is_compatible_input_width<Yams1v1>(Yams1v1::kTensorSizeV1));
+    EXPECT_TRUE(is_compatible_input_width<Yams1v1>(Yams1v1::kTensorSizeV2));
+
+    // Invalid versions, mismatched pairs, wider checkpoints, and 2v2 widths.
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(0, Yams1v1::kTensorSizeV1));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(-1, Yams1v1::kTensorSizeV1));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV1, Yams1v1::kTensorSizeV2));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV2, Yams1v1::kTensorSizeV1));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionLatest, Yams1v1::kTensorSize + 1));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV1, Yams2v2::kTensorSizeV1));
+    EXPECT_FALSE(is_compatible_input_width<Yams1v1>(0));
+    EXPECT_FALSE(is_compatible_input_width<Yams1v1>(Yams1v1::kTensorSize + 1));
+    EXPECT_FALSE(is_compatible_input_width<Yams1v1>(Yams2v2::kTensorSizeV1));
+
+#ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
+    // V6 extends V4 directly (V1, V2, V3, V4, V6); sibling branch V5 is rejected.
+    EXPECT_TRUE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV3, Yams1v1::kTensorSizeV3));
+    EXPECT_TRUE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV4, Yams1v1::kTensorSizeV4));
+    EXPECT_TRUE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV6, Yams1v1::kTensorSizeV6));
+    EXPECT_TRUE(is_compatible_input_width<Yams1v1>(Yams1v1::kTensorSizeV3));
+    EXPECT_TRUE(is_compatible_input_width<Yams1v1>(Yams1v1::kTensorSizeV4));
+    EXPECT_TRUE(is_compatible_input_width<Yams1v1>(Yams1v1::kTensorSizeV6));
+
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV5, Yams1v1::kTensorSizeV5));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV5, Yams1v1::kTensorSizeV6));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV6, Yams1v1::kTensorSizeV5));
+    EXPECT_FALSE(is_compatible_input_width<Yams1v1>(Yams1v1::kTensorSizeV5));
+#elif defined(PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT)
+    // V5 extends V4 directly (V1..V5); sibling branch V6 is rejected.
+    EXPECT_TRUE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV3, Yams1v1::kTensorSizeV3));
+    EXPECT_TRUE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV4, Yams1v1::kTensorSizeV4));
+    EXPECT_TRUE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV5, Yams1v1::kTensorSizeV5));
+    EXPECT_TRUE(is_compatible_input_width<Yams1v1>(Yams1v1::kTensorSizeV3));
+    EXPECT_TRUE(is_compatible_input_width<Yams1v1>(Yams1v1::kTensorSizeV4));
+    EXPECT_TRUE(is_compatible_input_width<Yams1v1>(Yams1v1::kTensorSizeV5));
+
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV6, Yams1v1::kTensorSizeV6));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV6, Yams1v1::kTensorSizeV5));
+    EXPECT_FALSE(is_compatible_input_width<Yams1v1>(Yams1v1::kTensorSizeV6));
+#elif defined(PRO_YAMS_DP_DUEL_EXPERIMENT)
+    EXPECT_TRUE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV3, Yams1v1::kTensorSizeV3));
+    EXPECT_TRUE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV4, Yams1v1::kTensorSizeV4));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV5, Yams1v1::kTensorSizeV5));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV6, Yams1v1::kTensorSizeV6));
+    EXPECT_FALSE(is_compatible_input_width<Yams1v1>(Yams1v1::kTensorSizeV5));
+    EXPECT_FALSE(is_compatible_input_width<Yams1v1>(Yams1v1::kTensorSizeV6));
+#elif defined(PRO_YAMS_DP_RISK_EXPERIMENT)
+    EXPECT_TRUE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV3, Yams1v1::kTensorSizeV3));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV4, Yams1v1::kTensorSizeV4));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV5, Yams1v1::kTensorSizeV5));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV6, Yams1v1::kTensorSizeV6));
+#else
+    // Default V2 build rejects all wider experimental layouts.
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV3, Yams1v1::kTensorSizeV3));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV4, Yams1v1::kTensorSizeV4));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV5, Yams1v1::kTensorSizeV5));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams1v1>(kTensorVersionV6, Yams1v1::kTensorSizeV6));
+    EXPECT_FALSE(is_compatible_input_width<Yams1v1>(Yams1v1::kTensorSizeV3));
+    EXPECT_FALSE(is_compatible_input_width<Yams1v1>(Yams1v1::kTensorSizeV4));
+    EXPECT_FALSE(is_compatible_input_width<Yams1v1>(Yams1v1::kTensorSizeV5));
+    EXPECT_FALSE(is_compatible_input_width<Yams1v1>(Yams1v1::kTensorSizeV6));
+#endif
+}
+
+TEST(GameTraitsTensorLayout, CompatibleTensorLayout2v2) {
+    EXPECT_TRUE(is_compatible_tensor_layout<Yams2v2>(kTensorVersionV1, Yams2v2::kTensorSizeV1));
+    EXPECT_TRUE(is_compatible_tensor_layout<Yams2v2>(kTensorVersionV2, Yams2v2::kTensorSizeV2));
+    EXPECT_TRUE(is_compatible_tensor_layout<Yams2v2>(kTensorVersionV3, Yams2v2::kTensorSizeV3));
+    EXPECT_TRUE(is_compatible_input_width<Yams2v2>(Yams2v2::kTensorSizeV1));
+    EXPECT_TRUE(is_compatible_input_width<Yams2v2>(Yams2v2::kTensorSizeV2));
+    EXPECT_TRUE(is_compatible_input_width<Yams2v2>(Yams2v2::kTensorSizeV3));
+
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams2v2>(0, Yams2v2::kTensorSizeV1));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams2v2>(kTensorVersionV4, Yams2v2::kTensorSizeV3));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams2v2>(kTensorVersionV6, Yams2v2::kTensorSizeV3));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams2v2>(kTensorVersionV3, Yams2v2::kTensorSizeV3 + 1));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams2v2>(kTensorVersionV1, Yams2v2::kTensorSizeV2));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams2v2>(kTensorVersionV2, Yams2v2::kTensorSizeV3));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams2v2>(kTensorVersionV3, Yams2v2::kTensorSizeV2));
+    EXPECT_FALSE(is_compatible_tensor_layout<Yams2v2>(kTensorVersionV2, Yams1v1::kTensorSizeV2));
+    EXPECT_FALSE(is_compatible_input_width<Yams2v2>(Yams2v2::kTensorSizeV3 + 1));
+    EXPECT_FALSE(is_compatible_input_width<Yams2v2>(Yams1v1::kTensorSizeV2));
+}

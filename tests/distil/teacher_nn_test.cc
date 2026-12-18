@@ -98,6 +98,101 @@ TEST(NNTeacherTest, RejectsActivationMismatch) {
     std::filesystem::remove(stem + ".optimizer");
 }
 
+TEST(NNTeacherTest, LoadsAndEvaluates2v2V3Teacher) {
+    ensure_tables();
+    const std::string stem = "/tmp/distil_nn_test_2v2_v3_ckpt";
+    write_tiny_teacher_ckpt(stem, kGameVariant2v2, "tanh",
+                            /*hidden_layers=*/1, /*hidden_width=*/16,
+                            /*tensor_version=*/kTensorVersionV3);
+
+    NNTeacher<Yams2v2> teacher(stem, torch::kCPU, /*use_margin=*/true);
+    EXPECT_EQ(teacher.tensor_version(), kTensorVersionV3);
+    EXPECT_EQ(teacher.input_size(), Yams2v2::kTensorSizeV3);
+
+    GameState2v2 gs; GameContext2v2 ctx; SolverBuffers buffers{};
+    RNG rng(777);
+    init_game<Yams2v2>(gs, ctx, rng);
+    solver_get_requests<Yams2v2>(gs, ctx, *g_tables, buffers);
+    ASSERT_GT(buffers.request_count, 0);
+
+    const int n  = buffers.request_count;
+    const int kT = Yams2v2::kTensorSize;
+    std::vector<float> tensors(static_cast<size_t>(n) * kT);
+    generate_tensor_batch<Yams2v2>(
+        gs.board, ctx, gs.board.current_player,
+        buffers.requests, n, *g_tables, tensors.data());
+
+    std::vector<double> targets(n, 0.0);
+    teacher.evaluate(gs.board, ctx, buffers.requests, n,
+                     tensors.data(), /*tensor_stride=*/kT,
+                     targets.data(), nullptr);
+
+    InferenceEngine direct(
+        std::shared_ptr<ProYamsNet>(&teacher.model(), [](ProYamsNet*){}),
+        torch::kCPU);
+    std::vector<double> evs_direct(n, 0.0);
+    direct.batch_inference(tensors.data(), n, evs_direct.data());
+
+    for (int i = 0; i < n; ++i) {
+        EXPECT_NEAR(targets[i], evs_direct[i], 1e-9) << "i=" << i;
+    }
+
+    std::filesystem::remove(stem + ".model");
+    std::filesystem::remove(stem + ".optimizer");
+}
+
+TEST(NNTeacherTest, RejectsIncompatible1v1TensorLayout) {
+    ensure_tables();
+    const std::string stem = "/tmp/distil_nn_test_incompat_1v1_ckpt";
+    std::filesystem::remove(stem + ".model");
+    std::filesystem::remove(stem + ".optimizer");
+
+    ModelConfig cfg;
+    cfg.game_variant      = kGameVariant1v1;
+    cfg.hidden_layers     = 1;
+    cfg.hidden_width      = 16;
+    cfg.output_activation = "tanh";
+    cfg.loss_function     = "mse";
+    cfg.architecture      = "mlp";
+#ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
+    // Sibling branch V5 is incompatible with a V6 build.
+    cfg.tensor_version = kTensorVersionV5;
+    cfg.input_size     = Yams1v1::kTensorSizeV5;
+#else
+    // V6 is wider than non-V6 builds.
+    cfg.tensor_version = kTensorVersionV6;
+    cfg.input_size     = Yams1v1::kTensorSizeV6;
+#endif
+    {
+        ModelTrainer trainer(cfg, torch::Device(torch::kCPU));
+        trainer.save_checkpoint(stem, /*step=*/0, /*temp=*/0.0, /*eps=*/0.0);
+    }
+
+    EXPECT_THROW({
+        NNTeacher<Yams1v1> t(stem, torch::kCPU, /*use_margin=*/true);
+    }, std::runtime_error);
+
+    std::filesystem::remove(stem + ".model");
+    std::filesystem::remove(stem + ".optimizer");
+}
+
+#ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
+TEST(NNTeacherTest, V6BuildAcceptsV4Teacher) {
+    ensure_tables();
+    const std::string stem = "/tmp/distil_nn_test_v4_in_v6_ckpt";
+    write_tiny_teacher_ckpt(stem, kGameVariant1v1, "tanh",
+                            /*hidden_layers=*/1, /*hidden_width=*/16,
+                            /*tensor_version=*/kTensorVersionV4);
+
+    NNTeacher<Yams1v1> teacher(stem, torch::kCPU, /*use_margin=*/true);
+    EXPECT_EQ(teacher.tensor_version(), kTensorVersionV4);
+    EXPECT_EQ(teacher.input_size(), Yams1v1::kTensorSizeV4);
+
+    std::filesystem::remove(stem + ".model");
+    std::filesystem::remove(stem + ".optimizer");
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // evaluate(): matches a direct InferenceEngine call on the same model.
 // ---------------------------------------------------------------------------

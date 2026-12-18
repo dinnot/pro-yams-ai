@@ -76,8 +76,7 @@ std::vector<Participant> load_participants(const std::string& file, torch::Devic
         if (p.kind == "nn") {
             auto cfg = ModelTrainer::config_from_checkpoint(p.spec);
             if (cfg.game_variant != kVariant || cfg.output_activation != "sigmoid" ||
-                cfg.input_size != tensor_size_for_version<G>(cfg.tensor_version) ||
-                cfg.input_size > G::kTensorSize)
+                !is_compatible_tensor_layout<G>(cfg.tensor_version, cfg.input_size))
                 throw std::runtime_error("unsupported model for this build: " + p.spec);
             ModelTrainer trainer(cfg, device);
             trainer.load_weights(p.spec);

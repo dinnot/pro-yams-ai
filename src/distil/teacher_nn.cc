@@ -45,22 +45,15 @@ NNTeacher<Traits>::NNTeacher(const std::string& checkpoint_stem,
     // ancestor of this build's latest, so a prefix read is well-defined.
     input_size_     = teacher_cfg.input_size;
     tensor_version_ = teacher_cfg.tensor_version;
-    const int expected_for_version = tensor_size_for_version<Traits>(tensor_version_);
-    if (input_size_ != expected_for_version) {
+    const int latest_version = latest_tensor_version_for_game(expected_variant<Traits>());
+    if (!is_compatible_tensor_layout<Traits>(tensor_version_, input_size_)) {
         throw std::runtime_error(
-            "NNTeacher: checkpoint input_size (" + std::to_string(input_size_) +
-            ") is inconsistent with its tensor_version (" +
-            std::to_string(tensor_version_) + ", expected " +
-            std::to_string(expected_for_version) + "): " + checkpoint_stem);
-    }
-    if (tensor_version_ > kTensorVersionLatest ||
-        input_size_ > Traits::kTensorSize) {
-        throw std::runtime_error(
-            "NNTeacher: checkpoint tensor_version (" +
-            std::to_string(tensor_version_) +
-            ") is newer than this build's latest (" +
-            std::to_string(kTensorVersionLatest) +
-            ") — cannot prefix-read a future layout: " + checkpoint_stem);
+            "NNTeacher: checkpoint tensor layout (tensor_version=" +
+            std::to_string(tensor_version_) + ", input_size=" +
+            std::to_string(input_size_) +
+            ") is incompatible with this build's layout (latest tensor_version=" +
+            std::to_string(latest_version) + ", kTensorSize=" +
+            std::to_string(Traits::kTensorSize) + "): " + checkpoint_stem);
     }
 
     // Step 3: validate output activation matches the target shape so the

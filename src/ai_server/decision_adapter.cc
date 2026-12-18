@@ -28,6 +28,18 @@ bool decide_action(const GameStateT<Traits>& state,
         return false;
     }
 
+    const int model_input_size = engine.input_size();
+    if (model_input_size > Traits::kTensorSize ||
+        !is_compatible_input_width<Traits>(model_input_size)) {
+        if (error) {
+            *error = "incompatible model input_size (" +
+                     std::to_string(model_input_size) +
+                     ") for this build's tensor layout (kTensorSize=" +
+                     std::to_string(Traits::kTensorSize) + ")";
+        }
+        return false;
+    }
+
     generate_tensor_batch<Traits>(state.board, ctx,
                                  static_cast<int>(state.board.current_player),
                                  buffers.requests, buffers.request_count,
@@ -35,7 +47,6 @@ bool decide_action(const GameStateT<Traits>& state,
 
     {
         torch::NoGradGuard no_grad;
-        const int model_input_size = engine.input_size();
         if (model_input_size < Traits::kTensorSize) {
             // Older checkpoint predating a tensor-layout widening. The wider
             // layout is an append-only, byte-exact prefix of the narrower one

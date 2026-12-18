@@ -58,7 +58,7 @@ int main(int argc, char** argv) try {
     auto src_cfg = ModelTrainer::config_from_checkpoint(parent);
     if (src_cfg.game_variant != kGameVariant1v1 || src_cfg.architecture != "mlp" ||
         src_cfg.output_activation != "sigmoid" || src_cfg.hidden_layers != 3 ||
-        src_cfg.input_size != tensor_size_for_version<Yams1v1>(src_cfg.tensor_version) ||
+        !is_compatible_tensor_layout<Yams1v1>(src_cfg.tensor_version, src_cfg.input_size) ||
         (width < src_cfg.hidden_width || (active && width == src_cfg.hidden_width)))
         throw std::runtime_error("need a compatible three-layer 1v1 sigmoid MLP; equal width requires --zero-branch");
     auto cfg = src_cfg;

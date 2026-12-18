@@ -41,8 +41,8 @@ void require(bool ok, const std::string& message) {
 std::shared_ptr<ProYamsNet> load(const std::string& stem) {
     auto c = ModelTrainer::config_from_checkpoint(stem);
     require(c.game_variant == kGameVariant1v1 && c.output_activation == "sigmoid" &&
-            c.input_size == tensor_size_for_version<G>(c.tensor_version),
-            "need a versioned 1v1 probability checkpoint: " + stem);
+            is_compatible_tensor_layout<G>(c.tensor_version, c.input_size),
+            "need a compatible versioned 1v1 probability checkpoint: " + stem);
     ModelTrainer t(c, torch::kCPU);
     t.load_weights(stem);
     return t.clone_for_inference(torch::kCPU);

@@ -36,8 +36,8 @@ Models load_models(const std::vector<std::string>& paths, torch::Device device) 
     for (const auto& path : paths) {
         auto cfg = ModelTrainer::config_from_checkpoint(path);
         if (cfg.game_variant != kGameVariant1v1 || cfg.output_activation != "sigmoid" ||
-            cfg.input_size != tensor_size_for_version<G>(cfg.tensor_version))
-            throw std::runtime_error("expected versioned 1v1 probability model: " + path);
+            !is_compatible_tensor_layout<G>(cfg.tensor_version, cfg.input_size))
+            throw std::runtime_error("expected compatible versioned 1v1 probability model: " + path);
         ModelTrainer trainer(cfg, device);
         trainer.load_weights(path);
         models.push_back(trainer.clone_for_inference(device));

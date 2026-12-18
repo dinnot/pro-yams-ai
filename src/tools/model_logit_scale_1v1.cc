@@ -34,8 +34,8 @@ int main(int argc, char** argv) try {
     torch::set_num_interop_threads(1);
     auto cfg = ModelTrainer::config_from_checkpoint(parent);
     if (cfg.game_variant != kGameVariant1v1 || cfg.output_activation != "sigmoid" ||
-        cfg.input_size != tensor_size_for_version<Yams1v1>(cfg.tensor_version))
-        throw std::runtime_error("need a versioned 1v1 probability model");
+        !is_compatible_tensor_layout<Yams1v1>(cfg.tensor_version, cfg.input_size))
+        throw std::runtime_error("need a compatible versioned 1v1 probability model");
     ModelTrainer trainer(cfg, torch::kCPU);
     trainer.load_weights(parent);
     auto& model = trainer.model_mut();

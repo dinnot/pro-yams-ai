@@ -32,9 +32,10 @@ void pooled_forward(ProYamsNet& model, torch::Device device, const float* rows,
     // prevent was invisible at runtime and only showed up as bad training data
     // hours later. A width that disagrees with the model is the same class of
     // silent error, so refuse it here.
-    if (input_width <= 0 || input_width > Traits::kTensorSize) {
+    if (!is_compatible_input_width<Traits>(input_width)) {
         throw std::runtime_error("pooled_forward: input_width " + std::to_string(input_width) +
-                                 " outside (0, " + std::to_string(Traits::kTensorSize) + "]");
+                                 " is incompatible with this build's tensor layout (kTensorSize=" +
+                                 std::to_string(Traits::kTensorSize) + ")");
     }
     if (input_width != model.config().input_size) {
         throw std::runtime_error("pooled_forward: input_width " + std::to_string(input_width) +

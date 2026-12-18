@@ -178,6 +178,14 @@ std::unique_ptr<VariantService> start_variant(const ServerArgs& args, const std:
     if (model_cfg.game_variant != expected_game_variant)
         throw std::runtime_error("checkpoint game_variant (" + std::to_string(model_cfg.game_variant) +
                                  ") does not match variant " + variant);
+    if (!is_compatible_tensor_layout<Traits>(model_cfg.tensor_version, model_cfg.input_size))
+        throw std::runtime_error(
+            "checkpoint tensor layout (tensor_version=" + std::to_string(model_cfg.tensor_version) +
+            ", input_size=" + std::to_string(model_cfg.input_size) +
+            ") is incompatible with variant " + variant +
+            " in this build (latest tensor_version=" +
+            std::to_string(latest_tensor_version_for_game(expected_game_variant)) +
+            ", kTensorSize=" + std::to_string(Traits::kTensorSize) + "): " + spec.checkpoint);
     ModelTrainer trainer(model_cfg, device);
     trainer.load_weights(spec.checkpoint);
     vs->model = trainer.clone_for_inference(device);
