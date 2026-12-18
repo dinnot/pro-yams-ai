@@ -317,3 +317,66 @@ TEST(TrajectoryTest, TDLambda_ExcludedSeatValuesDoNotLeakIntoTargets) {
     extract_training_samples(game, TDMode::kTDLambda, 0.5, false, 4000.0, false, t, 6, 1);
     for (int i = 0; i < 3; ++i) EXPECT_NEAR(t[i].target, s[i].target, 1e-12);
 }
+
+// ---------------------------------------------------------------------------
+// TD(0) in a past-opponent game: mirrors TDLambda_ExcludedSeatValuesDoNotLeakIntoTargets.
+// Excluded seat values must not leak into TD(0) targets, the learner's last
+// step gets the terminal outcome, earlier steps bootstrap from the next kept
+// learner step, and TD(0) matches TD(λ=0) when no step is exploratory.
+// ---------------------------------------------------------------------------
+TEST(TrajectoryTest, TD0_ExcludedSeatValuesDoNotLeakIntoTargets) {
+    GameInstance game = make_game_with_trajectory(6, 0.8);
+    // Distinct learner (seat 0) values; seat 1 = frozen old network.
+    game.trajectory[0].value = 0.25;
+    game.trajectory[2].value = 0.45;
+    game.trajectory[4].value = 0.75;
+    for (int i = 1; i < 6; i += 2) game.trajectory[i].value = 0.99;
+
+    TrainingSample s[6];
+    const int n = extract_training_samples(game, TDMode::kTD0, 0.0, false, 4000.0, false,
+                                           s, 6, /*exclude_player=*/1);
+    ASSERT_EQ(n, 3);
+    EXPECT_NEAR(s[0].target, 0.45, 1e-9);  // step 0 bootstraps from step 2
+    EXPECT_NEAR(s[1].target, 0.75, 1e-9);  // step 2 bootstraps from step 4
+    EXPECT_NEAR(s[2].target, 0.8, 1e-9);   // step 4: terminal outcome for seat 0
+
+    // Equivalence with TD(λ=0.0) when no step is exploratory.
+    TrainingSample tdl[6];
+    const int n_tdl = extract_training_samples(game, TDMode::kTDLambda, 0.0, false, 4000.0, false,
+                                               tdl, 6, /*exclude_player=*/1);
+    ASSERT_EQ(n_tdl, n);
+    for (int i = 0; i < n; ++i) EXPECT_NEAR(s[i].target, tdl[i].target, 1e-12);
+
+    // Changing the excluded seat's values changes nothing.
+    for (int i = 1; i < 6; i += 2) game.trajectory[i].value = 0.01;
+    TrainingSample t[6];
+    const int n2 = extract_training_samples(game, TDMode::kTD0, 0.0, false, 4000.0, false,
+                                            t, 6, /*exclude_player=*/1);
+    ASSERT_EQ(n2, n);
+    for (int i = 0; i < n; ++i) EXPECT_NEAR(t[i].target, s[i].target, 1e-12);
+
+    // Also verify excluding seat 0 (learner is seat 1, trailing excluded step 6).
+    GameInstance game2 = make_game_with_trajectory(7, 0.8);
+    game2.trajectory[1].value = 0.30;
+    game2.trajectory[3].value = 0.55;
+    game2.trajectory[5].value = 0.70;
+    for (int i = 0; i < 7; i += 2) game2.trajectory[i].value = 0.99;
+
+    TrainingSample s2[7], tdl2[7];
+    const int n_p1 = extract_training_samples(game2, TDMode::kTD0, 0.0, false, 4000.0, false,
+                                              s2, 7, /*exclude_player=*/0);
+    const int n_p1_tdl = extract_training_samples(game2, TDMode::kTDLambda, 0.0, false, 4000.0, false,
+                                                  tdl2, 7, /*exclude_player=*/0);
+    ASSERT_EQ(n_p1, 3);
+    ASSERT_EQ(n_p1_tdl, 3);
+    EXPECT_NEAR(s2[0].target, 0.55, 1e-9);        // step 1 -> step 3
+    EXPECT_NEAR(s2[1].target, 0.70, 1e-9);        // step 3 -> step 5
+    EXPECT_NEAR(s2[2].target, 1.0 - 0.8, 1e-9);   // step 5 -> terminal for seat 1
+    for (int i = 0; i < 3; ++i) EXPECT_NEAR(s2[i].target, tdl2[i].target, 1e-12);
+
+    for (int i = 0; i < 7; i += 2) game2.trajectory[i].value = 0.02;
+    TrainingSample t2[7];
+    ASSERT_EQ(extract_training_samples(game2, TDMode::kTD0, 0.0, false, 4000.0, false,
+                                       t2, 7, /*exclude_player=*/0), 3);
+    for (int i = 0; i < 3; ++i) EXPECT_NEAR(t2[i].target, s2[i].target, 1e-12);
+}
