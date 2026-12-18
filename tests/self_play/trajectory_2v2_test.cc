@@ -160,3 +160,73 @@ TEST(Trajectory2v2Test, TDLambda_WatkinsCutAgainstTeammate_NoFlip) {
                 1e-9)
         << "Watkin's cut against teammate's exploratory value must not flip";
 }
+
+// ---------------------------------------------------------------------------
+// TD(0) in a 2v2 past-opponent game: excluded team's values must not leak into
+// learner-team targets. Earlier learner steps bootstrap from the next kept
+// learner-team step (no flip across teammates), the learner team's last step
+// receives the terminal outcome, and TD(0) matches TD(λ=0) with no exploratory
+// steps.
+// ---------------------------------------------------------------------------
+TEST(Trajectory2v2Test, TD0_ExcludedSeatValuesDoNotLeakIntoTargets) {
+    // Steps: 0(P0), 1(P1), 2(P2), 3(P3), 4(P0), 5(P1).
+    // Excluding seat 1 excludes all of Team 1 = {P1, P3}.
+    GameInstance2v2 game = make_2v2_trajectory(/*steps=*/6, /*result_p0=*/0.8, /*value=*/0.5);
+    game.trajectory[0].value = 0.25;  // P0 (Team 0)
+    game.trajectory[2].value = 0.45;  // P2 (Team 0)
+    game.trajectory[4].value = 0.75;  // P0 (Team 0)
+    game.trajectory[1].value = 0.99;  // P1 (Team 1, excluded)
+    game.trajectory[3].value = 0.95;  // P3 (Team 1, excluded)
+    game.trajectory[5].value = 0.91;  // P1 (Team 1, excluded)
+
+    TrainingSample2v2 s[6];
+    const int n = extract_training_samples<Yams2v2>(
+        game, TDMode::kTD0, 0.0, false, 4000.0, false, s, 6, /*exclude_player=*/1);
+    ASSERT_EQ(n, 3);
+    EXPECT_NEAR(s[0].target, 0.45, 1e-9);  // P0 (step 0) -> P2 (step 2), teammate no flip
+    EXPECT_NEAR(s[1].target, 0.75, 1e-9);  // P2 (step 2) -> P0 (step 4), teammate no flip
+    EXPECT_NEAR(s[2].target, 0.8, 1e-9);   // P0 (step 4) -> terminal outcome for Team 0
+
+    // Equivalence with TD(λ=0.0) when no step is exploratory.
+    TrainingSample2v2 tdl[6];
+    const int n_tdl = extract_training_samples<Yams2v2>(
+        game, TDMode::kTDLambda, 0.0, false, 4000.0, false, tdl, 6, /*exclude_player=*/1);
+    ASSERT_EQ(n_tdl, n);
+    for (int i = 0; i < n; ++i) EXPECT_NEAR(s[i].target, tdl[i].target, 1e-12);
+
+    // Changing the excluded team's values changes nothing.
+    game.trajectory[1].value = 0.01;
+    game.trajectory[3].value = 0.05;
+    game.trajectory[5].value = 0.09;
+    TrainingSample2v2 t[6];
+    const int n2 = extract_training_samples<Yams2v2>(
+        game, TDMode::kTD0, 0.0, false, 4000.0, false, t, 6, /*exclude_player=*/1);
+    ASSERT_EQ(n2, n);
+    for (int i = 0; i < n; ++i) EXPECT_NEAR(t[i].target, s[i].target, 1e-12);
+
+    // Also verify excluding Team 0 via seat 2 (learner is Team 1 = {P1, P3},
+    // with trailing excluded step 6 belonging to P2).
+    GameInstance2v2 game2 = make_2v2_trajectory(/*steps=*/7, /*result_p0=*/0.8, /*value=*/0.5);
+    game2.trajectory[1].value = 0.30;  // P1 (Team 1)
+    game2.trajectory[3].value = 0.55;  // P3 (Team 1)
+    game2.trajectory[5].value = 0.70;  // P1 (Team 1)
+    for (int i = 0; i < 7; i += 2) game2.trajectory[i].value = 0.99;
+
+    TrainingSample2v2 s2[7], tdl2[7];
+    const int n_t1 = extract_training_samples<Yams2v2>(
+        game2, TDMode::kTD0, 0.0, false, 4000.0, false, s2, 7, /*exclude_player=*/2);
+    const int n_t1_tdl = extract_training_samples<Yams2v2>(
+        game2, TDMode::kTDLambda, 0.0, false, 4000.0, false, tdl2, 7, /*exclude_player=*/2);
+    ASSERT_EQ(n_t1, 3);
+    ASSERT_EQ(n_t1_tdl, 3);
+    EXPECT_NEAR(s2[0].target, 0.55, 1e-9);        // P1 (step 1) -> P3 (step 3)
+    EXPECT_NEAR(s2[1].target, 0.70, 1e-9);        // P3 (step 3) -> P1 (step 5)
+    EXPECT_NEAR(s2[2].target, 1.0 - 0.8, 1e-9);   // P1 (step 5) -> terminal for Team 1
+    for (int i = 0; i < 3; ++i) EXPECT_NEAR(s2[i].target, tdl2[i].target, 1e-12);
+
+    for (int i = 0; i < 7; i += 2) game2.trajectory[i].value = 0.02;
+    TrainingSample2v2 t2[7];
+    ASSERT_EQ(extract_training_samples<Yams2v2>(
+        game2, TDMode::kTD0, 0.0, false, 4000.0, false, t2, 7, /*exclude_player=*/2), 3);
+    for (int i = 0; i < 3; ++i) EXPECT_NEAR(t2[i].target, s2[i].target, 1e-12);
+}

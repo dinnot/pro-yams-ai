@@ -153,9 +153,16 @@ int extract_training_samples(const GameInstanceT<Traits>& game,
             target = terminal_for(my_player);
             break;
 
-        case TDMode::kTD0:
-            if (i + 1 < game.trajectory_length) {
-                const TrajectoryStepT<Traits>& next = game.trajectory[i + 1];
+        case TDMode::kTD0: {
+            int next_idx = i + 1;
+            if (exclude_player >= 0) {
+                while (next_idx < traj_len &&
+                       Traits::are_teammates(game.trajectory[next_idx].player, exclude_player)) {
+                    ++next_idx;
+                }
+            }
+            if (next_idx < traj_len) {
+                const TrajectoryStepT<Traits>& next = game.trajectory[next_idx];
                 target = Traits::are_teammates(next.player, my_player)
                     ? next.value
                     : flip(next.value);
@@ -163,6 +170,7 @@ int extract_training_samples(const GameInstanceT<Traits>& game,
                 target = terminal_for(my_player);
             }
             break;
+        }
 
         case TDMode::kTDLambda: {
             const double g = g_team0[i];
