@@ -5,6 +5,7 @@
 #include <vector>
 #include "config/config_loader.h"
 #include "config/config_printer.h"
+#include "config/config_validator.h"
 
 TEST(ConfigLoader, TrainingSeedRoutesFromCLIRegardlessOfArgumentOrder) {
     AppConfig cfg;
@@ -65,4 +66,35 @@ TEST(ConfigLoader, PartialResumeOverlayPreservesSeedAndModelSettings) {
     EXPECT_EQ(restored.num_steps, 3);
     EXPECT_EQ(restored.training.checkpoint_dir, "resumed_output");
     EXPECT_EQ(restored.resume_path, directory.string());
+}
+
+TEST(ConfigLoader, GameVariant2v2SetsTensorVersionAndPassesValidation) {
+    for (const std::string& mode : {"train", "distil"}) {
+        AppConfig cfg = default_config();
+        std::vector<std::string> args = {"test", "--mode", mode, "--game_variant", "2v2"};
+        std::vector<char*> argv;
+        for (auto& a : args) argv.push_back(a.data());
+        apply_cli_overrides(cfg, static_cast<int>(argv.size()), argv.data());
+
+        const ModelConfig& m = (mode == "distil") ? cfg.distil.student_model : cfg.training.model;
+        EXPECT_EQ(m.game_variant, kGameVariant2v2) << "mode=" << mode;
+        EXPECT_EQ(m.tensor_version, kTensorVersionV3) << "mode=" << mode;
+        EXPECT_EQ(m.input_size, Yams2v2::kTensorSizeV3) << "mode=" << mode;
+
+        const auto validation = validate_config(cfg);
+        EXPECT_TRUE(validation.ok)
+            << "mode=" << mode << " error="
+            << (validation.errors.empty() ? "" : validation.errors.front());
+
+        // Switching back to 1v1 restores 1v1's latest tensor version and width.
+        std::vector<std::string> back_args = {"test", "--mode", mode, "--game_variant", "1v1"};
+        std::vector<char*> back_argv;
+        for (auto& a : back_args) back_argv.push_back(a.data());
+        apply_cli_overrides(cfg, static_cast<int>(back_argv.size()), back_argv.data());
+
+        EXPECT_EQ(m.game_variant, kGameVariant1v1) << "mode=" << mode;
+        EXPECT_EQ(m.tensor_version, latest_tensor_version_for_game(kGameVariant1v1)) << "mode=" << mode;
+        EXPECT_EQ(m.input_size, Yams1v1::kTensorSize) << "mode=" << mode;
+        EXPECT_TRUE(validate_config(cfg).ok) << "mode=" << mode;
+    }
 }

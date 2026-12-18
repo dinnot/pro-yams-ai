@@ -121,7 +121,7 @@ int main(int argc, char** argv) try {
     require(!device.is_cuda() || torch::cuda::is_available(), "CUDA unavailable");
     auto cfg = ModelTrainer::config_from_checkpoint(parent);
     require(cfg.game_variant == kGameVariant1v1 && cfg.output_activation == "sigmoid" &&
-            cfg.input_size == tensor_size_for_version<Yams1v1>(cfg.tensor_version), "invalid parent model");
+            is_compatible_tensor_layout<Yams1v1>(cfg.tensor_version, cfg.input_size), "invalid parent model");
     cfg.learning_rate = lr;
     cfg.loss_function = "mse";
     const auto branch = read_json(branch_report);

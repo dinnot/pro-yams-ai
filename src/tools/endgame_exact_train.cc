@@ -859,8 +859,8 @@ int main(int argc, char** argv) {
             throw std::runtime_error("baseline YAML hash does not match corpus manifest");
         }
         const Json& baseline_identity = manifest.at("baseline");
-        if (checkpoint_cfg.input_size !=
-                tensor_size_for_version<Yams1v1>(checkpoint_cfg.tensor_version) ||
+        if (!is_compatible_tensor_layout<Yams1v1>(checkpoint_cfg.tensor_version,
+                                                  checkpoint_cfg.input_size) ||
             checkpoint_cfg.input_size != baseline_identity.at("input_width").get<int>() ||
             checkpoint_cfg.tensor_version !=
                 baseline_identity.at("tensor_version").get<int>() ||

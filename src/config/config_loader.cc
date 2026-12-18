@@ -282,6 +282,7 @@ void apply_cli_overrides(AppConfig& config, int argc, char* argv[]) {
         else if (arg == "--game_variant" && i + 1 < argc) {
             int gv = parse_game_variant(argv[++i]);
             m_target.game_variant = gv;
+            m_target.tensor_version = latest_tensor_version_for_game(gv);
             // input_size is derived from (variant, tensor_version) — re-derive
             // it now that the variant changed.
             m_target.input_size = tensor_size_for(gv, m_target.tensor_version);

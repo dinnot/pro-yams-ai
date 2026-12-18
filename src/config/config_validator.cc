@@ -48,16 +48,24 @@ static void validate_model_common(const ModelConfig& m, ValidationResult& r,
         fail("tensor_version must be in [" + std::to_string(kTensorVersionV1) +
              ", " + std::to_string(latest_tensor_version_for_game(m.game_variant)) + "]");
     } else {
-        // input_size is fully determined by (game_variant, tensor_version).
-        const int expected = (m.game_variant == kGameVariant2v2)
-            ? tensor_size_for_version<Yams2v2>(m.tensor_version)
-            : tensor_size_for_version<Yams1v1>(m.tensor_version);
-        if (m.input_size != expected) {
-            fail("input_size must equal " + std::to_string(expected) +
-                 " for game_variant=" +
-                 (m.game_variant == kGameVariant2v2 ? std::string("2v2")
-                                                    : std::string("1v1")) +
-                 " tensor_version=" + std::to_string(m.tensor_version));
+        const bool compatible = (m.game_variant == kGameVariant2v2)
+            ? is_compatible_tensor_layout<Yams2v2>(m.tensor_version, m.input_size)
+            : is_compatible_tensor_layout<Yams1v1>(m.tensor_version, m.input_size);
+        if (!compatible) {
+            // input_size is fully determined by (game_variant, tensor_version).
+            const int expected = (m.game_variant == kGameVariant2v2)
+                ? tensor_size_for_version<Yams2v2>(m.tensor_version)
+                : tensor_size_for_version<Yams1v1>(m.tensor_version);
+            if (m.input_size != expected) {
+                fail("input_size must equal " + std::to_string(expected) +
+                     " for game_variant=" +
+                     (m.game_variant == kGameVariant2v2 ? std::string("2v2")
+                                                        : std::string("1v1")) +
+                     " tensor_version=" + std::to_string(m.tensor_version));
+            } else {
+                fail("tensor_version=" + std::to_string(m.tensor_version) +
+                     " is incompatible with this build's tensor layout");
+            }
         }
     }
 }

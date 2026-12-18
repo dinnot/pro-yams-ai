@@ -1,7 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <filesystem>
+
 #include "eval/evaluator.h"
+#include "eval/tournament.h"
 #include "model/pro_yams_net.h"
+#include "model/trainer.h"
 #include "solver/precomputed_tables.h"
 
 // ---------------------------------------------------------------------------
@@ -155,4 +159,59 @@ TEST(RunEvaluationTest, AverageMarginIncludesAllGames) {
     // Since we can't easily mock play_eval_game here without refactoring, 
     // we just ensure it runs and produces a value.
     EXPECT_TRUE(r.total_games == 10);
+}
+
+TEST(TournamentManagerLayoutTest, EnforcesCompatibleTensorLayouts) {
+    ensure_tables();
+    auto write_ckpt = [](const std::string& stem, int variant, int version, int width) {
+        std::filesystem::remove(stem + ".model");
+        std::filesystem::remove(stem + ".optimizer");
+        ModelConfig cfg;
+        cfg.game_variant      = variant;
+        cfg.tensor_version    = version;
+        cfg.input_size        = width;
+        cfg.hidden_layers     = 1;
+        cfg.hidden_width      = 16;
+        cfg.output_activation = "sigmoid";
+        cfg.loss_function     = "bce";
+        cfg.architecture      = "mlp";
+        ModelTrainer trainer(cfg, torch::Device(torch::kCPU));
+        trainer.save_checkpoint(stem, /*step=*/0, /*temp=*/0.0, /*eps=*/0.0);
+    };
+
+    const std::string incompat_stem = "/tmp/tournament_layout_test_incompat";
+#ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
+    // In a V6 build, V4 (1340) must be accepted and sibling V5 (1356) rejected.
+    const std::string v4_stem = "/tmp/tournament_layout_test_v4";
+    write_ckpt(v4_stem, kGameVariant1v1, kTensorVersionV4, Yams1v1::kTensorSizeV4);
+    {
+        TournamentManager tm(*g_tables, torch::kCPU);
+        TournamentParticipant nn;
+        nn.id = "v4"; nn.name = "v4"; nn.type = AgentType::kNN; nn.path = v4_stem;
+        TournamentParticipant h;
+        h.id = "h2"; h.name = "h2"; h.type = AgentType::kHeuristicV2;
+        std::string err;
+        ASSERT_TRUE(tm.start_tournament({nn, h}, /*games_per_matchup=*/1, err)) << err;
+        tm.stop();
+    }
+    std::filesystem::remove(v4_stem + ".model");
+    std::filesystem::remove(v4_stem + ".optimizer");
+
+    write_ckpt(incompat_stem, kGameVariant1v1, kTensorVersionV5, Yams1v1::kTensorSizeV5);
+#else
+    write_ckpt(incompat_stem, kGameVariant1v1, kTensorVersionV6, Yams1v1::kTensorSizeV6);
+#endif
+
+    {
+        TournamentManager tm(*g_tables, torch::kCPU);
+        TournamentParticipant nn;
+        nn.id = "bad"; nn.name = "bad"; nn.type = AgentType::kNN; nn.path = incompat_stem;
+        TournamentParticipant h;
+        h.id = "h2"; h.name = "h2"; h.type = AgentType::kHeuristicV2;
+        std::string err;
+        EXPECT_FALSE(tm.start_tournament({nn, h}, /*games_per_matchup=*/1, err));
+        EXPECT_FALSE(err.empty());
+    }
+    std::filesystem::remove(incompat_stem + ".model");
+    std::filesystem::remove(incompat_stem + ".optimizer");
 }

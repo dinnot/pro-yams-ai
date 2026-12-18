@@ -9,6 +9,8 @@
 // engine/game_traits.h's tensor versioning policy), so tools driving those
 // checkpoints need this instead.
 
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <torch/torch.h>
@@ -113,6 +115,12 @@ void versioned_nn_play_turn(ProYamsNet& model, torch::Device device,
     if (rows > 0) {
         torch::NoGradGuard no_grad;
         const int in = model.config().input_size;
+        if (!is_compatible_input_width<Traits>(in)) {
+            throw std::runtime_error(
+                "versioned_nn_play_turn: model input_size (" + std::to_string(in) +
+                ") is incompatible with this build's tensor layout (kTensorSize=" +
+                std::to_string(Traits::kTensorSize) + ")");
+        }
         auto input = torch::from_blob(
             tensor_buffer.data(), {rows, Traits::kTensorSize}, torch::kFloat32);
         if (in < Traits::kTensorSize)

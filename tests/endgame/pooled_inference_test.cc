@@ -20,9 +20,13 @@
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
+#include "engine/game_flow.h"
 #include "engine/game_traits.h"
+#include "engine/rng.h"
 #include "model/trainer.h"
+#include "solver/precomputed_tables.h"
 #include "tools/pooled_inference.h"
+#include "tools/versioned_nn_play_turn.h"
 
 namespace {
 
@@ -135,3 +139,62 @@ TEST(PooledInference, RejectsWidthDisagreeingWithModel) {
                      holder.model_mut(), torch::Device(torch::kCPU), rows.data(), 4, 0, out),
                  std::runtime_error);
 }
+
+#ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
+TEST(PooledInference, V6BuildAcceptsV4AndRejectsSiblingV5) {
+    // V4 (1340) is a valid prefix of V6 (1424) and must be accepted.
+    expect_pooled_matches_per_row<Yams1v1>(Yams1v1::kTensorSizeV4, 16, 77);
+
+    // V5 (1356, turn flexibility) is an incompatible sibling branch off V4
+    // and must be rejected rather than silently fed Group P features.
+    {
+        ModelConfig v5_cfg = make_config(Yams1v1::kTensorSizeV5);
+        v5_cfg.tensor_version = kTensorVersionV5;
+        ModelTrainer holder(v5_cfg, torch::Device(torch::kCPU));
+        holder.model_mut().eval();
+        const auto rows = random_rows(4, Yams1v1::kTensorSize, 88);
+        std::vector<float> out;
+        EXPECT_THROW(endgame_tool::pooled_forward<Yams1v1>(
+                         holder.model_mut(), torch::Device(torch::kCPU),
+                         rows.data(), 4, Yams1v1::kTensorSizeV5, out),
+                     std::runtime_error);
+    }
+
+    // Same contract in versioned_nn_play_turn<Yams1v1>: V4 works, V5 throws.
+    PrecomputedTables tables;
+    init_precomputed_tables(tables);
+    SolverBuffers buffers{};
+    SolverConfig greedy{};
+    std::vector<float> tensor_buf(
+        static_cast<size_t>(kMaxAfterstateRequests) * Yams1v1::kTensorSize);
+
+    {
+        ModelConfig v4_cfg = make_config(Yams1v1::kTensorSizeV4);
+        v4_cfg.tensor_version = kTensorVersionV4;
+        ModelTrainer holder(v4_cfg, torch::Device(torch::kCPU));
+        holder.model_mut().eval();
+        GameStateT<Yams1v1> state;
+        GameContextT<Yams1v1> ctx;
+        RNG rng(101);
+        init_game<Yams1v1>(state, ctx, rng);
+        EXPECT_NO_THROW(versioned_nn_play_turn<Yams1v1>(
+            holder.model_mut(), torch::Device(torch::kCPU),
+            state, ctx, tables, buffers, tensor_buf, greedy, rng));
+    }
+
+    {
+        ModelConfig v5_cfg = make_config(Yams1v1::kTensorSizeV5);
+        v5_cfg.tensor_version = kTensorVersionV5;
+        ModelTrainer holder(v5_cfg, torch::Device(torch::kCPU));
+        holder.model_mut().eval();
+        GameStateT<Yams1v1> state;
+        GameContextT<Yams1v1> ctx;
+        RNG rng(102);
+        init_game<Yams1v1>(state, ctx, rng);
+        EXPECT_THROW(versioned_nn_play_turn<Yams1v1>(
+                         holder.model_mut(), torch::Device(torch::kCPU),
+                         state, ctx, tables, buffers, tensor_buf, greedy, rng),
+                     std::runtime_error);
+    }
+}
+#endif

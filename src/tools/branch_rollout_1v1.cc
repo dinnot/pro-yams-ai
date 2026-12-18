@@ -216,7 +216,7 @@ int main(int argc, char** argv) try {
     set_game_rules(GameRules{});
     auto cfg = ModelTrainer::config_from_checkpoint(parent);
     require(cfg.game_variant == kGameVariant1v1 && cfg.output_activation == "sigmoid" &&
-            cfg.input_size == tensor_size_for_version<G>(cfg.tensor_version), "invalid parent model");
+            is_compatible_tensor_layout<G>(cfg.tensor_version, cfg.input_size), "invalid parent model");
     ModelTrainer trainer(cfg, torch::kCPU);
     trainer.load_weights(parent);
     auto model = trainer.clone_for_inference(torch::kCPU);

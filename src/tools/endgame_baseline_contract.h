@@ -71,8 +71,8 @@ inline BaselineContract validate_baseline_contract(
         contract.hidden_layers != checkpoint.hidden_layers ||
         contract.hidden_width != checkpoint.hidden_width ||
         contract.architecture != checkpoint.architecture ||
-        checkpoint.input_size !=
-            tensor_size_for_version<Traits>(checkpoint.tensor_version)) {
+        !is_compatible_tensor_layout<Traits>(checkpoint.tensor_version,
+                                             checkpoint.input_size)) {
         throw std::runtime_error(
             "baseline YAML does not match checkpoint metadata: yaml=" +
             std::to_string(contract.input_size) + "/" +
