@@ -103,14 +103,15 @@ public:
     int capacity() const { return capacity_; }
 
     // -- Binary file format -------------------------------------------------
-    //   [0]   uint32_t  magic    = 0x52504C42 ("RPLB")
-    //   [4]   uint32_t  version  = 1 (ordinary) / 2 (auxiliary payload)
+    //   [0]   uint32_t  magic        = 0x52504C42 ("RPLB")
+    //   [4]   uint32_t  version      = 1 (ordinary) / 2 (auxiliary payload)
     //   [8]   int32_t   capacity
     //   [12]  int32_t   size
     //   [16]  int32_t   write_pos
-    //   [20]  int32_t   padding (reserved)
+    //   [20]  int32_t   sample_bytes = sizeof(Sample) (0 in legacy files)
     //   [24]  Sample[size]  — stored in logical order (oldest first)
-    static constexpr uint32_t kMagic   = 0x52504C42u;
+    static constexpr uint32_t kMagic       = 0x52504C42u;
+    static constexpr uint64_t kHeaderBytes = 24;
 #ifdef PRO_YAMS_AUX_DUEL_EXPERIMENT
     static constexpr uint32_t kVersion = 2u; // Payload appends six terminal-column targets.
 #else
@@ -125,19 +126,19 @@ public:
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
         if (!f) throw std::runtime_error("ReplayBuffer::save: cannot open " + path);
 
-        uint32_t magic   = kMagic;
-        uint32_t version = kVersion;
-        int32_t  cap     = static_cast<int32_t>(capacity_);
-        int32_t  size_v  = static_cast<int32_t>(n);
-        int32_t  wpos    = static_cast<int32_t>(write_pos_);
-        int32_t  pad     = 0;
+        uint32_t magic        = kMagic;
+        uint32_t version      = kVersion;
+        int32_t  cap          = static_cast<int32_t>(capacity_);
+        int32_t  size_v       = static_cast<int32_t>(n);
+        int32_t  wpos         = static_cast<int32_t>(write_pos_);
+        int32_t  sample_bytes = static_cast<int32_t>(sizeof(Sample));
 
-        f.write(reinterpret_cast<const char*>(&magic),   sizeof(magic));
-        f.write(reinterpret_cast<const char*>(&version), sizeof(version));
-        f.write(reinterpret_cast<const char*>(&cap),     sizeof(cap));
-        f.write(reinterpret_cast<const char*>(&size_v),  sizeof(size_v));
-        f.write(reinterpret_cast<const char*>(&wpos),    sizeof(wpos));
-        f.write(reinterpret_cast<const char*>(&pad),     sizeof(pad));
+        f.write(reinterpret_cast<const char*>(&magic),        sizeof(magic));
+        f.write(reinterpret_cast<const char*>(&version),      sizeof(version));
+        f.write(reinterpret_cast<const char*>(&cap),          sizeof(cap));
+        f.write(reinterpret_cast<const char*>(&size_v),       sizeof(size_v));
+        f.write(reinterpret_cast<const char*>(&wpos),         sizeof(wpos));
+        f.write(reinterpret_cast<const char*>(&sample_bytes), sizeof(sample_bytes));
 
         if (n < capacity_) {
             f.write(reinterpret_cast<const char*>(data_.data()),
@@ -159,28 +160,72 @@ public:
         std::ifstream f(path, std::ios::binary);
         if (!f) return false;
 
-        uint32_t magic, version;
-        int32_t  cap, size_v, wpos, pad;
+        uint32_t magic = 0, version = 0;
+        int32_t  cap = 0, size_v = 0, wpos = 0, sample_bytes = 0;
 
-        f.read(reinterpret_cast<char*>(&magic),   sizeof(magic));
-        f.read(reinterpret_cast<char*>(&version), sizeof(version));
-        f.read(reinterpret_cast<char*>(&cap),     sizeof(cap));
-        f.read(reinterpret_cast<char*>(&size_v),  sizeof(size_v));
-        f.read(reinterpret_cast<char*>(&wpos),    sizeof(wpos));
-        f.read(reinterpret_cast<char*>(&pad),     sizeof(pad));
+        f.read(reinterpret_cast<char*>(&magic),        sizeof(magic));
+        f.read(reinterpret_cast<char*>(&version),      sizeof(version));
+        f.read(reinterpret_cast<char*>(&cap),          sizeof(cap));
+        f.read(reinterpret_cast<char*>(&size_v),       sizeof(size_v));
+        f.read(reinterpret_cast<char*>(&wpos),         sizeof(wpos));
+        f.read(reinterpret_cast<char*>(&sample_bytes), sizeof(sample_bytes));
 
         if (!f || magic != kMagic || version != kVersion)
             throw std::runtime_error("ReplayBuffer::load: corrupt file " + path);
 
+        if (size_v < 0 || cap <= 0) {
+            throw std::runtime_error(
+                "ReplayBuffer::load: invalid header bounds in " + path +
+                " (capacity=" + std::to_string(cap) +
+                ", size=" + std::to_string(size_v) + ")");
+        }
+
+        constexpr int32_t kExpectedSampleBytes = static_cast<int32_t>(sizeof(Sample));
+        if (sample_bytes != 0 && sample_bytes != kExpectedSampleBytes) {
+            throw std::runtime_error(
+                "ReplayBuffer::load: sample byte size mismatch in " + path +
+                " (expected " + std::to_string(kExpectedSampleBytes) +
+                ", stored " + std::to_string(sample_bytes) + ")");
+        }
+
+        f.seekg(0, std::ios::end);
+        const std::streamoff file_size = f.tellg();
+        if (!f || file_size < 0)
+            throw std::runtime_error("ReplayBuffer::load: cannot determine file size for " + path);
+
+        const uint64_t expected_bytes =
+            kHeaderBytes + static_cast<uint64_t>(size_v) * static_cast<uint64_t>(sizeof(Sample));
+        if (static_cast<uint64_t>(file_size) != expected_bytes) {
+            throw std::runtime_error(
+                "ReplayBuffer::load: file size mismatch in " + path +
+                " (expected " + std::to_string(expected_bytes) +
+                " bytes for " + std::to_string(size_v) + " samples of " +
+                std::to_string(sizeof(Sample)) + " bytes, got " +
+                std::to_string(static_cast<uint64_t>(file_size)) + ")");
+        }
+
         std::lock_guard<std::mutex> lock(mutex_);
 
         int load_count = static_cast<int>(size_v);
-        if (load_count > capacity_) load_count = capacity_;
+        uint64_t skip_samples = 0;
+        if (load_count > capacity_) {
+            skip_samples = static_cast<uint64_t>(load_count - capacity_);
+            load_count = capacity_;
+        }
 
-        f.read(reinterpret_cast<char*>(data_.data()),
-               static_cast<std::streamsize>(load_count) * sizeof(Sample));
+        const uint64_t read_offset =
+            kHeaderBytes + skip_samples * static_cast<uint64_t>(sizeof(Sample));
+        f.seekg(static_cast<std::streamoff>(read_offset), std::ios::beg);
         if (!f)
-            throw std::runtime_error("ReplayBuffer::load: data truncated in " + path);
+            throw std::runtime_error("ReplayBuffer::load: seek failed in " + path);
+
+        if (load_count > 0) {
+            f.read(reinterpret_cast<char*>(data_.data()),
+                   static_cast<std::streamsize>(load_count) *
+                       static_cast<std::streamsize>(sizeof(Sample)));
+            if (!f)
+                throw std::runtime_error("ReplayBuffer::load: data truncated in " + path);
+        }
 
         write_pos_   = load_count % capacity_;
         total_added_ = load_count;
