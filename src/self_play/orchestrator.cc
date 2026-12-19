@@ -24,7 +24,7 @@ SelfPlayOrchestratorT<Traits>::SelfPlayOrchestratorT(
       tables_(tables),
       inference_(inference),
       opponent_inference_(opponent_inference),
-      solver_config_(solver_config) {}
+      solver_config_(std::make_shared<const SolverConfig>(solver_config)) {}
 
 template <typename Traits>
 SelfPlayOrchestratorT<Traits>::~SelfPlayOrchestratorT() {
@@ -39,6 +39,7 @@ template <typename Traits>
 void SelfPlayOrchestratorT<Traits>::start() {
     const uint64_t base_seed = 0x1234567890ABCDEFULL;
 
+    const auto initial_config = solver_config_.load(std::memory_order_acquire);
     games_.reserve(config_.num_games);
     for (int i = 0; i < config_.num_games; ++i) {
         auto game = std::make_unique<Instance>();
@@ -50,12 +51,12 @@ void SelfPlayOrchestratorT<Traits>::start() {
         game->result           = 0.0;
         init_game<Traits>(game->state, game->ctx, game->rng);
         game->heuristic_version = random_heuristic_version(game->rng);
-        counterfactual_start::initialize(*game, solver_config_);
+        counterfactual_start::initialize(*game, *initial_config);
         game->phase = GamePhase::kNeedRequests;
 
-        if (i == 0 && solver_config_.debug_mode) {
+        if (i == 0 && initial_config->debug_mode) {
             game->is_debug_game = true;
-            game->debug_log_path = solver_config_.debug_log_path;
+            game->debug_log_path = initial_config->debug_log_path;
 
             auto parent = std::filesystem::path(game->debug_log_path).parent_path();
             if (!parent.empty()) {
@@ -90,7 +91,7 @@ void SelfPlayOrchestratorT<Traits>::start() {
             std::ref(available_queue_), std::ref(*batch_manager_),
             opp_bm_ptr,
             std::ref(completed_queue_),
-            std::ref(tables_), std::ref(solver_config_),
+            std::ref(tables_), std::cref(solver_config_),
             std::ref(shutdown_),
             stats_ptr);
     }
@@ -173,7 +174,7 @@ void SelfPlayOrchestratorT<Traits>::recycle_game(Instance* game, uint64_t new_se
     game->past_opponent_player = game->use_past_opponent ? past_opponent_player : -1;
     init_game<Traits>(game->state, game->ctx, game->rng);
     game->heuristic_version = random_heuristic_version(game->rng);
-    counterfactual_start::initialize(*game, solver_config_);
+    counterfactual_start::initialize(*game, *solver_config_.load(std::memory_order_acquire));
     game->phase = GamePhase::kNeedRequests;
 
     if (game->is_debug_game) {

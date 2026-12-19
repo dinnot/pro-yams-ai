@@ -64,7 +64,7 @@ void coordinator_thread(BatchManagerT<Traits>& batch_manager,
         }
         if (!batch) break;
 
-        int total_tensors = batch->committed_count.load(std::memory_order_relaxed);
+        int total_tensors = batch->committed_count.load(std::memory_order_acquire);
         int num_entries = batch->entries.size();
 
         if (total_tensors == 0) {

@@ -102,17 +102,17 @@ public:
     float* reserve(int req_count, Batch*& out_batch, int& out_offset) {
         assert(req_count > 0 && req_count <= max_tensors_);
 
-        while (!shutdown_.load(std::memory_order_relaxed)) {
+        while (!shutdown_.load(std::memory_order_acquire)) {
             Batch* batch_to_push = nullptr;
             {
                 std::lock_guard<std::mutex> active_lock(active_mtx_);
                 if (active_batch_) {
                     int current = active_batch_->reserved_count.load(std::memory_order_relaxed);
-                    if (current + req_count <= max_tensors_) {
+                    if (req_count <= max_tensors_ - current) {
                         out_offset = current;
                         active_batch_->reserved_count.fetch_add(req_count, std::memory_order_relaxed);
                         out_batch = active_batch_;
-                        return active_batch_->data_ptr + (out_offset * Traits::kTensorSize);
+                        return active_batch_->data_ptr + static_cast<size_t>(out_offset) * Traits::kTensorSize;
                     }
                     batch_to_push = flush_active_batch_locked();
                 }
@@ -129,9 +129,9 @@ public:
             {
                 std::unique_lock<std::mutex> pool_lock(pool_mtx_);
                 pool_cv_.wait(pool_lock, [this]() {
-                    return !free_batches_.empty() || shutdown_.load(std::memory_order_relaxed);
+                    return !free_batches_.empty() || shutdown_.load(std::memory_order_acquire);
                 });
-                if (shutdown_.load(std::memory_order_relaxed)) return nullptr;
+                if (shutdown_.load(std::memory_order_acquire)) return nullptr;
                 candidate = free_batches_.back();
                 free_batches_.pop_back();
             }
@@ -172,7 +172,9 @@ public:
             batch->entries.push_back({game, offset, req_count});
         }
 
-        int prev_committed = batch->committed_count.fetch_add(req_count, std::memory_order_relaxed);
+        // Publish our rows and entry, and carry earlier commits forward to
+        // whichever thread enqueues the batch (last committer or flusher).
+        int prev_committed = batch->committed_count.fetch_add(req_count, std::memory_order_acq_rel);
         int new_committed = prev_committed + req_count;
 
         bool should_push = false;
@@ -210,7 +212,7 @@ public:
     /// Blocks until a full or timed-out batch is ready for inference.
     Batch* pop_ready_batch() {
         std::unique_lock<std::mutex> lock(ready_mtx_);
-        while (ready_batches_.empty() && !shutdown_.load(std::memory_order_relaxed)) {
+        while (ready_batches_.empty() && !shutdown_.load(std::memory_order_acquire)) {
             lock.unlock();
 
             bool has_deadline = false;
@@ -242,6 +244,10 @@ public:
                 continue;
             }
 
+            // A push or shutdown could have occurred while ready_mtx_ was unlocked.
+            if (!ready_batches_.empty() || shutdown_.load(std::memory_order_acquire))
+                break;
+
             if (has_deadline) {
                 // Sleep until either a ready batch arrives or the active
                 // batch's timeout is reached.
@@ -256,7 +262,7 @@ public:
             }
         }
 
-        if (shutdown_.load(std::memory_order_relaxed) && ready_batches_.empty()) {
+        if (shutdown_.load(std::memory_order_acquire) && ready_batches_.empty()) {
             return nullptr;
         }
 
@@ -275,9 +281,17 @@ public:
 
     /// Shutdown signal.
     void shutdown() {
-        shutdown_.store(true, std::memory_order_relaxed);
+        // Synchronize with each predicate check so the notification cannot
+        // fall between that check and the wait. Never hold both locks at once.
+        {
+            std::lock_guard<std::mutex> lock(pool_mtx_);
+            shutdown_.store(true, std::memory_order_release);
+        }
         pool_cv_.notify_all();
-        ready_cv_.notify_all();
+        {
+            std::lock_guard<std::mutex> lock(ready_mtx_);
+            ready_cv_.notify_all();
+        }
     }
 
 private:
@@ -288,7 +302,7 @@ private:
         active_batch_ = nullptr;
 
         int reserved = b->reserved_count.load(std::memory_order_relaxed);
-        int committed = b->committed_count.load(std::memory_order_relaxed);
+        int committed = b->committed_count.load(std::memory_order_acquire);
 
         if (reserved == 0) {
             std::lock_guard<std::mutex> pool_lock(pool_mtx_);

@@ -6,6 +6,8 @@
 #include "model/pro_yams_net.h"
 
 #include <chrono>
+#include <cmath>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -92,6 +94,70 @@ TEST(IntegrationTest, GamesCompleteWithNN) {
         double r = g->result;
         EXPECT_TRUE(r == 0.0 || r == 0.5 || r == 1.0)
             << "Invalid result: " << r;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Repeated solver config publication while several CPU workers play games.
+// ---------------------------------------------------------------------------
+TEST(IntegrationTest, ConcurrentSolverConfigUpdatesWhileGamesComplete) {
+    ensure_init();
+
+    constexpr int kNumGames = 4;
+
+    SelfPlayConfig cfg;
+    cfg.num_workers         = 4;
+    cfg.num_games           = kNumGames;
+    cfg.max_inference_batch = 1024;
+    cfg.min_games_per_batch = 1;
+    cfg.batch_timeout_ms    = 2;
+
+    SolverConfig config;
+    SelfPlayOrchestrator orch(cfg, *g_tables, *g_engine, config);
+    orch.start();
+
+    GameInstance* completed[kNumGames]{};
+    int count = 0;
+    int updates = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+    while (count < kNumGames && std::chrono::steady_clock::now() < deadline) {
+        // Vary both numeric fields and heap-backed strings without enabling logging.
+        const int variant = updates % 4;
+        config.exploration_enabled = true;
+        config.placement_temperature = 0.05 * (1 + variant);
+        config.hold_temperature = 0.05 * (4 - variant);
+        config.heuristic_weight = 0.25 * variant;
+        config.debug_log_path = std::string(32 * (1 + variant), 'a' + variant);
+        orch.update_solver_config(config);
+        ++updates;
+
+        count += orch.collect_completed(completed + count, kNumGames - count);
+        if (count < kNumGames)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    orch.stop();
+
+    EXPECT_GE(updates, 8);
+    ASSERT_EQ(count, kNumGames);
+    for (const GameInstance* game : completed) {
+        ASSERT_NE(game, nullptr);
+        ASSERT_NE(game->current_turn_config, nullptr);
+        // All fields in the final turn must come from the same update.
+        const auto& snapshot = *game->current_turn_config;
+        ASSERT_FALSE(snapshot.debug_log_path.empty());
+        const int variant = snapshot.debug_log_path.front() - 'a';
+        ASSERT_GE(variant, 0);
+        ASSERT_LT(variant, 4);
+        EXPECT_EQ(snapshot.debug_log_path, std::string(32 * (1 + variant), 'a' + variant));
+        EXPECT_EQ(snapshot.placement_temperature, 0.05 * (1 + variant));
+        EXPECT_EQ(snapshot.hold_temperature, 0.05 * (4 - variant));
+        EXPECT_EQ(snapshot.heuristic_weight, 0.25 * variant);
+        ASSERT_EQ(game->trajectory_length, GameInstance::kMaxTrajectorySteps);
+        EXPECT_TRUE(game->result == 0.0 || game->result == 0.5 || game->result == 1.0);
+        for (const auto& step : game->trajectory) {
+            EXPECT_TRUE(step.player == 0 || step.player == 1);
+            EXPECT_TRUE(std::isfinite(step.value));
+        }
     }
 }
 

@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <thread>
 
 // Shared precomputed tables — expensive to build, so init once.
@@ -59,11 +60,12 @@ TEST(WorkerTest, ChanceControlUsesUnconditionalExpectationOnLuckyFirstRoll) {
     std::atomic<bool> shutdown{false};
     auto config = greedy_config();
     config.record_chance_control = true;
+    AtomicSolverConfig published(std::make_shared<const SolverConfig>(config));
     game->solver_buffers.dp_computed = false;
     game->phase = GamePhase::kNeedResolve;
     available.push(game.get());
     available.push(nullptr);
-    worker_thread<Yams1v1>(available, bm, nullptr, completed, *g_tables, config, shutdown);
+    worker_thread<Yams1v1>(available, bm, nullptr, completed, *g_tables, published, shutdown);
     ASSERT_EQ(game->trajectory_length, 1);
     const auto& step = game->trajectory[0];
     EXPECT_TRUE(step.chance_control_valid);
@@ -85,11 +87,12 @@ TEST(WorkerTest, NeedRequests_PushesToPending) {
     available.push(game.get());
     available.push(nullptr);  // sentinel
 
+    AtomicSolverConfig published(std::make_shared<const SolverConfig>(greedy_config()));
     std::thread wt(worker_thread<Yams1v1>,
                    std::ref(available), std::ref(bm),
                    static_cast<BatchManager*>(nullptr),
                    std::ref(completed),
-                   std::ref(*g_tables), greedy_config(), std::ref(shutdown),
+                   std::ref(*g_tables), std::cref(published), std::ref(shutdown),
                    nullptr);
     wt.join();
 
@@ -124,11 +127,12 @@ TEST(WorkerTest, NeedResolve_RecordsTrajectory) {
     available.push(game.get());
     available.push(nullptr);  // sentinel
 
+    AtomicSolverConfig published(std::make_shared<const SolverConfig>(greedy_config()));
     std::thread wt(worker_thread<Yams1v1>,
                    std::ref(available), std::ref(bm),
                    static_cast<BatchManager*>(nullptr),
                    std::ref(completed),
-                   std::ref(*g_tables), greedy_config(), std::ref(shutdown),
+                   std::ref(*g_tables), std::cref(published), std::ref(shutdown),
                    nullptr);
     wt.join();
 
@@ -221,12 +225,13 @@ TEST(WorkerTest, Caching_PreventsDoubleBlending) {
     auto game = make_game(42);
     SolverConfig config = greedy_config();
     config.heuristic_weight = 0.5;
+    AtomicSolverConfig published(std::make_shared<const SolverConfig>(config));
 
     // Step 1: kNeedRequests sets flags
     game->phase = GamePhase::kNeedRequests;
     available.push(game.get());
     available.push(nullptr);
-    worker_thread<Yams1v1>(available, bm, nullptr, completed, *g_tables, config, shutdown);
+    worker_thread<Yams1v1>(available, bm, nullptr, completed, *g_tables, published, shutdown);
     
     EXPECT_FALSE(game->solver_buffers.dp_computed);
     EXPECT_FALSE(game->solver_buffers.evs_blended);
@@ -236,18 +241,23 @@ TEST(WorkerTest, Caching_PreventsDoubleBlending) {
     for (int i = 0; i < game->solver_buffers.request_count; ++i) game->solver_buffers.evs[i] = 0.6;
     available.push(game.get());
     available.push(nullptr);
-    worker_thread<Yams1v1>(available, bm, nullptr, completed, *g_tables, config, shutdown);
+    worker_thread<Yams1v1>(available, bm, nullptr, completed, *g_tables, published, shutdown);
 
     EXPECT_TRUE(game->solver_buffers.evs_blended);
     double blended_ev = game->solver_buffers.evs[0];
 
+    // A mid-turn update must not change the policy used for cached values.
+    config.heuristic_weight = 0.75;
+    published.store(std::make_shared<const SolverConfig>(config));
+
     // Step 3: kNeedResolve again (simulating reroll) should NOT blend again
     game->phase = GamePhase::kNeedResolve;
     game->solver_buffers.dp_computed = true; // Pretend we already solved once
-    // If it blends again, the EV will change. If it doesn't, it stays same.
-    available.push(game.get());
+    // The previous resolve already returned the game to the queue.
+    ASSERT_EQ(available.size(), 1);
     available.push(nullptr);
-    worker_thread<Yams1v1>(available, bm, nullptr, completed, *g_tables, config, shutdown);
+    worker_thread<Yams1v1>(available, bm, nullptr, completed, *g_tables, published, shutdown);
 
+    EXPECT_EQ(game->current_turn_config->heuristic_weight, 0.5);
     EXPECT_EQ(game->solver_buffers.evs[0], blended_ev) << "EV should not change on second resolve (reroll)";
 }

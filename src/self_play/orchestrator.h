@@ -10,6 +10,7 @@
 #include "self_play/game_instance.h"
 #include "self_play/game_queues.h"
 #include "self_play/batch_manager.h"
+#include "self_play/worker.h"
 #include "solver/precomputed_tables.h"
 #include "solver/solver.h"
 #include "model/inference.h"
@@ -55,7 +56,9 @@ public:
                       int past_opponent_player = -1);
 
     /// Update the solver config used by worker threads (e.g. temperature decay).
-    void update_solver_config(const SolverConfig& config) { solver_config_ = config; }
+    void update_solver_config(const SolverConfig& config) {
+        solver_config_.store(std::make_shared<const SolverConfig>(config), std::memory_order_release);
+    }
 
     /// True when this orchestrator was constructed with an opponent inference
     /// engine and is therefore wired for past-opponent games.
@@ -72,7 +75,7 @@ private:
     const PrecomputedTables& tables_;
     InferenceEngine&         inference_;
     InferenceEngine*         opponent_inference_;
-    SolverConfig             solver_config_;
+    AtomicSolverConfig       solver_config_;
 
     std::vector<std::unique_ptr<Instance>> games_;
 
