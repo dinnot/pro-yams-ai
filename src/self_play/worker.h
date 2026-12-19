@@ -1,12 +1,15 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include "engine/game_traits.h"
 #include "self_play/batch_manager.h"
 #include "self_play/debug_stats.h"
 #include "self_play/game_queues.h"
 #include "solver/precomputed_tables.h"
 #include "solver/solver.h"
+
+using AtomicSolverConfig = std::atomic<std::shared_ptr<const SolverConfig>>;
 
 // ---------------------------------------------------------------------------
 // worker_thread<Traits> — CPU-side game processing loop.
@@ -28,6 +31,7 @@ void worker_thread(GameQueueT<Traits>& available,
                    BatchManagerT<Traits>& batch_manager,
                    BatchManagerT<Traits>* opponent_batch_manager,
                    GameQueueT<Traits>& completed,
-                   const PrecomputedTables& tables, const SolverConfig& config,
+                   const PrecomputedTables& tables,
+                   const AtomicSolverConfig& solver_config,
                    std::atomic<bool>& shutdown,
                    SelfPlayDebugStats* debug_stats = nullptr);

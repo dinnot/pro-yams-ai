@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
+#include <latch>
 #include <memory>
 #include <random>
 #include <thread>
@@ -49,6 +51,49 @@ int token_to_slot(GameInstance* g) {
 }
 
 }  // namespace
+
+TEST(BatchManagerStressTest, ShutdownWakesWorkersWaitingForExhaustedPool) {
+    constexpr int kWaiters = 6;
+    for (int round = 0; round < 64; ++round) {
+        SCOPED_TRACE(round);
+        // Hold the only slot. No coordinator will recycle it during this round.
+        BatchManager manager(1, 1, /*use_pinned=*/false, /*timeout_ms=*/60000);
+        InferenceBatch* batch = nullptr;
+        int offset = 0;
+        float* row = manager.reserve(1, batch, offset);
+        ASSERT_NE(row, nullptr);
+        row[0] = 1.0f;
+
+        std::latch started(kWaiters);
+        std::thread committer([&] {
+            started.wait();
+            manager.commit(batch, nullptr, offset, 1);
+        });
+        std::vector<std::future<bool>> waiters;
+        for (int i = 0; i < kWaiters; ++i) {
+            waiters.push_back(std::async(std::launch::async, [&] {
+                InferenceBatch* candidate = nullptr;
+                int start = 0;
+                started.count_down();
+                return manager.reserve(1, candidate, start) == nullptr;
+            }));
+        }
+
+        started.wait();
+        manager.shutdown();
+        committer.join();
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        for (auto& waiter : waiters) {
+            if (waiter.wait_until(deadline) != std::future_status::ready) {
+                // Re-notify any stranded waiters before their futures join.
+                manager.shutdown();
+                FAIL() << "reserve() did not wake on the first shutdown";
+            }
+            EXPECT_TRUE(waiter.get());
+        }
+    }
+}
 
 TEST(BatchManagerStressTest, NoDoubleProcessOrLossUnderContention) {
     constexpr int kNumWorkers       = 16;

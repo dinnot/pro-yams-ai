@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include "engine/constants.h"
 #include "engine/game_state.h"
 #include "engine/game_context.h"
@@ -75,6 +76,8 @@ struct GameInstanceT {
                     // In 2v2: 1.0 = Team 0 wins, 0.0 = Team 1 wins.
     int    final_duel_margin = 0;  // Raw P0 (1v1) / Team-0 (2v2) duel points
 
+    // Rerolls can move between workers. Keep the policy used for this turn's cached EVs.
+    std::shared_ptr<const SolverConfig> current_turn_config;
     double current_turn_start_ev = 0.0;
     bool   current_turn_is_exploratory = false;
 

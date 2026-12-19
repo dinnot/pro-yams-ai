@@ -37,7 +37,8 @@ void worker_thread(GameQueueT<Traits>& available,
                    BatchManagerT<Traits>& batch_manager,
                    BatchManagerT<Traits>* opponent_batch_manager,
                    GameQueueT<Traits>& completed,
-                   const PrecomputedTables& tables, const SolverConfig& config,
+                   const PrecomputedTables& tables,
+                   const AtomicSolverConfig& solver_config,
                    std::atomic<bool>& shutdown,
                    SelfPlayDebugStats* debug_stats) {
     (void)shutdown;  // checked via nullptr sentinel from available queue
@@ -169,8 +170,10 @@ void worker_thread(GameQueueT<Traits>& available,
             bool is_first_resolve = !game->solver_buffers.dp_computed;
 
             if (is_first_resolve) {
+                game->current_turn_config = solver_config.load(std::memory_order_acquire);
                 game->current_turn_is_exploratory = false;
             }
+            const SolverConfig& config = *game->current_turn_config;
 
             if (is_first_resolve && config.heuristic_weight > 0.0001f) {
                 auto t_pure0 = debug_now(debug_stats);
@@ -451,9 +454,9 @@ void worker_thread(GameQueueT<Traits>& available,
 // ---------------------------------------------------------------------------
 template void worker_thread<Yams1v1>(GameQueueT<Yams1v1>&, BatchManagerT<Yams1v1>&,
                                      BatchManagerT<Yams1v1>*, GameQueueT<Yams1v1>&,
-                                     const PrecomputedTables&, const SolverConfig&,
+                                     const PrecomputedTables&, const AtomicSolverConfig&,
                                      std::atomic<bool>&, SelfPlayDebugStats*);
 template void worker_thread<Yams2v2>(GameQueueT<Yams2v2>&, BatchManagerT<Yams2v2>&,
                                      BatchManagerT<Yams2v2>*, GameQueueT<Yams2v2>&,
-                                     const PrecomputedTables&, const SolverConfig&,
+                                     const PrecomputedTables&, const AtomicSolverConfig&,
                                      std::atomic<bool>&, SelfPlayDebugStats*);
