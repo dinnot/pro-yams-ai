@@ -1,5 +1,7 @@
 #include "ai_server/ai_service.h"
 
+#include <exception>
+#include <iostream>
 #include <string>
 #include <vector>
 
@@ -39,21 +41,29 @@ grpc::Status YamsAIServiceImpl<Traits>::GetAction(grpc::ServerContext* /*context
     // Allocated per-call (not shared members) -- gRPC's default sync server
     // dispatches concurrent calls across a thread pool, and this avoids any
     // need for locking beyond InferenceEngine's own internal mutex.
-    SolverBuffers buffers{};
-    std::vector<float> tensor_buffer(
-        static_cast<size_t>(kMaxAfterstateRequests) * Traits::kTensorSize);
-    SolverResult result{};
-    if (!decide_action<Traits>(state, ctx, tables_, engine_, buffers, tensor_buffer,
-                              result, &error)) {
-        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, error);
-    }
+    try {
+        SolverBuffers buffers{};
+        std::vector<float> tensor_buffer(
+            static_cast<size_t>(kMaxAfterstateRequests) * Traits::kTensorSize);
+        SolverResult result{};
+        if (!decide_action<Traits>(state, ctx, tables_, engine_, buffers, tensor_buffer,
+                                  result, &error)) {
+            return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, error);
+        }
 
-    encode_action_response(result, response);
-    if (request->include_placement_values()) {
-        encode_placement_values<Traits>(state, ctx, tables_, buffers, response);
-        response->set_action_win_prob(result.expected_value);
+        encode_action_response(result, response);
+        if (request->include_placement_values()) {
+            encode_placement_values<Traits>(state, ctx, tables_, buffers, response);
+            response->set_action_win_prob(result.expected_value);
+        }
+        return grpc::Status::OK;
+    } catch (const std::exception& e) {
+        std::cerr << "[ai_service] GetAction exception: " << e.what() << "\n";
+        return grpc::Status(grpc::StatusCode::INTERNAL, e.what());
+    } catch (...) {
+        std::cerr << "[ai_service] GetAction unknown exception\n";
+        return grpc::Status(grpc::StatusCode::INTERNAL, "unknown internal error");
     }
-    return grpc::Status::OK;
 }
 
 template class YamsAIServiceImpl<Yams1v1>;

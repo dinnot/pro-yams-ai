@@ -33,6 +33,7 @@ add_executable(tensor_tests
     probability_table_test.cc
     tensor_test.cc
     tensor_batch_test.cc
+    tensor_distilled_risk_test.cc
     context_rebuild_test.cc
     # 2v2 migration Task 5:
     tensor_rotation_test.cc

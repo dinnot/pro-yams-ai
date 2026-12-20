@@ -356,15 +356,18 @@ static void compute_pc_data(const BoardStateT<Traits>& board,
             float ev_mid = get_middle_ev (dp, v, Sc_M, TM);
             float p_low = get_lower_prob (dp, v, Sc_L, TL);
             float ev_low = get_lower_ev  (dp, v, Sc_L, TL);
+            const float mu_u = eu > -1e10f ? std::max(0.0f, eu) : 0.0f;
+            const float mu_m = ev_mid > -1e10f ? std::max(0.0f, ev_mid) : 0.0f;
+            const float mu_l = ev_low > -1e10f ? std::max(0.0f, ev_low) : 0.0f;
 #ifdef PRO_YAMS_DP_RISK_EXPERIMENT
             if constexpr (std::is_same_v<Traits, Yams1v1>) {
                 float vu, vm, vl;
                 if (dp.distilled && dp.distilled->supports_variance()) {
                     // Distilled: the bundle ships the variances themselves
                     // (E[X^2]-E[X]^2 on two approximations would amplify errors).
-                    vu = eu > -1e10f ? dp.distilled->upper_var(v, Sc_U, TU, cur_upper) : 0;
-                    vm = ev_mid > -1e10f ? dp.distilled->middle_var(v, Sc_M, TM) : 0;
-                    vl = ev_low > -1e10f ? dp.distilled->lower_var(v, Sc_L, TL) : 0;
+                    vu = eu > -1e10f ? std::max(0.0f, dp.distilled->upper_var(v, Sc_U, TU, cur_upper)) : 0.0f;
+                    vm = ev_mid > -1e10f ? std::max(0.0f, dp.distilled->middle_var(v, Sc_M, TM)) : 0.0f;
+                    vl = ev_low > -1e10f ? std::max(0.0f, dp.distilled->lower_var(v, Sc_L, TL)) : 0.0f;
                 } else {
                     // Dense: unchanged expressions (trained models' inputs).
                     const float eu_sq = get_upper_ev_sq(dp, v, Sc_U, TU, cur_upper);
@@ -374,8 +377,8 @@ static void compute_pc_data(const BoardStateT<Traits>& board,
                     vm = ev_mid > -1e10f ? std::max(0.0f, em_sq-ev_mid*ev_mid) : 0;
                     vl = ev_low > -1e10f ? std::max(0.0f, el_sq-ev_low*ev_low) : 0;
                 }
-                d.risk_mu[ti] = eu+ev_mid+ev_low;
-                d.risk_var[ti] = vu+vm+vl;
+                d.risk_mu[ti] = mu_u + mu_m + mu_l;
+                d.risk_var[ti] = vu + vm + vl;
             }
 #endif
             float p_up_60 = get_upper_prob(dp, v, Sc_U, TU, R_clean);
@@ -388,9 +391,9 @@ static void compute_pc_data(const BoardStateT<Traits>& board,
             d.grp_F[f_idx++] = std::min(1.0f, std::max(0.0f, p_clean));
 
             if (ti == 0) {
-                eu_min = eu;
-                em_min = ev_mid;
-                el_min = ev_low;
+                eu_min = mu_u;
+                em_min = mu_m;
+                el_min = mu_l;
             }
         } else {
             for(int i=0; i<6; ++i) d.grp_E[e_idx++] = 0.0f;
@@ -405,7 +408,13 @@ static void compute_pc_data(const BoardStateT<Traits>& board,
     }
     d.e_raw = eu_min + em_min + el_min + static_cast<float>(filled_score);
 #ifdef PRO_YAMS_DP_RISK_EXPERIMENT
-    for (int ti = 0; ti < 3; ++ti) d.risk_mu[ti] += static_cast<float>(filled_score);
+    for (int ti = 0; ti < 3; ++ti) {
+        d.risk_mu[ti] += static_cast<float>(filled_score);
+        if (d.risk_mu[ti] <= 0.0f) {
+            d.risk_mu[ti] = 0.0f;
+            d.risk_var[ti] = 0.0f;
+        }
+    }
 #endif
 }
 
