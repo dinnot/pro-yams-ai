@@ -228,6 +228,8 @@ std::unique_ptr<VariantService> start_variant(const ServerArgs& args, const std:
     hb_config.device = device.is_cuda() ? "cuda" : "cpu";
     hb_config.interval_ms = args.heartbeat_interval_ms;
     hb_config.retry_base_ms = args.heartbeat_retry_base_ms;
+    // Read from the environment, not a flag, so the secret never shows in `ps`.
+    if (const char* secret = std::getenv("AI_HEARTBEAT_SECRET")) hb_config.auth_secret = secret;
     hb_config.advertise_addr =
         spec.advertise_addr.empty() ? ("127.0.0.1:" + std::to_string(spec.port)) : spec.advertise_addr;
     hb_config.instance_id = spec.instance_id.empty() ? hb_config.advertise_addr : spec.instance_id;
@@ -236,7 +238,9 @@ std::unique_ptr<VariantService> start_variant(const ServerArgs& args, const std:
     if (!args.backend_url.empty()) {
         std::cout << "[" << variant << "] heartbeat: registering with " << args.backend_url
                   << "/v1/ai/heartbeat every " << (args.heartbeat_interval_ms / 1000) << "s as instance \""
-                  << hb_config.instance_id << "\" (advertise " << hb_config.advertise_addr << ")\n";
+                  << hb_config.instance_id << "\" (advertise " << hb_config.advertise_addr << ")"
+                  << (hb_config.auth_secret.empty() ? " without a shared secret" : " with the shared secret")
+                  << "\n";
     }
     std::cout << "YamsAI server (" << variant << ") listening on " << vs->address
               << " (dp-mode=" << args.dp_mode << ")\n";

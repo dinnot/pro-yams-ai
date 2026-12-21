@@ -47,6 +47,9 @@ struct HeartbeatConfig {
     std::string advertise_addr;    // dialable host:port other hosts should use for gRPC
     std::string dp_mode;           // "real" | "distilled"
     std::string device;            // "cpu" | "cuda"
+    // Shared secret the backend requires on /v1/ai/heartbeat (its
+    // AI_HEARTBEAT_SECRET). Sent as "Authorization: Bearer <secret>" when set.
+    std::string auth_secret;
 
     // Steady-state lease renewal interval. Must stay comfortably under the
     // backend's staleness window (AI_POOL_STALENESS_MS, default 3x this).
@@ -136,7 +139,11 @@ private:
                 client_->set_keep_alive(true);
                 client_->set_default_headers({{"User-Agent", "pro-yams-ai_server/1 (heartbeat)"}});
             }
-            auto res = client_->Post("/v1/ai/heartbeat", body.dump(), "application/json");
+            httplib::Headers headers;
+            if (!config_.auth_secret.empty()) {
+                headers.emplace("Authorization", "Bearer " + config_.auth_secret);
+            }
+            auto res = client_->Post("/v1/ai/heartbeat", headers, body.dump(), "application/json");
             if (!res) {
                 failure = "no response";
             } else if (res->status >= 300) {

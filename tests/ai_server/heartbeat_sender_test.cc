@@ -29,6 +29,7 @@ public:
                          {
                              std::lock_guard<std::mutex> lock(mutex_);
                              bodies_.push_back(req.body);
+                             auths_.push_back(req.get_header_value("Authorization"));
                              stamps_.push_back(std::chrono::steady_clock::now());
                          }
                          if (count() <= fail_first_n_) {
@@ -64,6 +65,11 @@ public:
         return bodies_.at(i);
     }
 
+    std::string auth(size_t i) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return auths_.at(i);
+    }
+
     // Milliseconds between request i and request i+1.
     long long gap_ms(size_t i) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -90,6 +96,7 @@ private:
     int fail_first_n_ = 0;
     std::mutex mutex_;
     std::vector<std::string> bodies_;
+    std::vector<std::string> auths_;
     std::vector<std::chrono::steady_clock::time_point> stamps_;
 };
 
@@ -127,6 +134,30 @@ TEST(HeartbeatSenderTest, SendsImmediatelyOnStart) {
     EXPECT_EQ(body.at("endpoint"), "127.0.0.1:60051");
     EXPECT_EQ(body.at("dpMode"), "real");
     EXPECT_EQ(body.at("device"), "cuda");
+}
+
+// The backend rejects heartbeats without its shared secret in production, so a
+// configured secret has to travel as a bearer token -- and none is sent when
+// no secret is configured.
+TEST(HeartbeatSenderTest, SendsTheSharedSecretAsABearerToken) {
+    StubBackend with_secret;
+    HeartbeatConfig config = make_config(with_secret.url());
+    config.interval_ms = 600000;
+    config.auth_secret = "s3cret-value";
+    HeartbeatSender sender(config);
+    sender.start();
+    ASSERT_TRUE(with_secret.wait_for(1, 5000));
+    sender.stop();
+    EXPECT_EQ(with_secret.auth(0), "Bearer s3cret-value");
+
+    StubBackend without_secret;
+    HeartbeatConfig plain = make_config(without_secret.url());
+    plain.interval_ms = 600000;
+    HeartbeatSender plain_sender(plain);
+    plain_sender.start();
+    ASSERT_TRUE(without_secret.wait_for(1, 5000));
+    plain_sender.stop();
+    EXPECT_EQ(without_secret.auth(0), "");
 }
 
 // The steady interval is the ceiling for retries, not the floor: a failed beat
