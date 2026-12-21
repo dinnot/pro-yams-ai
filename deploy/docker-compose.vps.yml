@@ -26,6 +26,10 @@ services:
       BACKEND_URL: "http://host.docker.internal:18300"
       ADVERTISE_ADDR_1V1: "127.0.0.1:50051"
       ADVERTISE_ADDR_2V2: "127.0.0.1:50052"
+    # AI_HEARTBEAT_SECRET=<same value as in ~/proyams.env>: the backend rejects
+    # heartbeats without it. Create next to this file with mode 600; not in git.
+    env_file:
+      - heartbeat.env
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
