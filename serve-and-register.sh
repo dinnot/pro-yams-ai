@@ -38,6 +38,16 @@ set -euo pipefail
 # Config
 # ---------------------------------------------------------------------------
 AI_DIR="$HOME/pro_yams_ai"
+
+# Shared secret the proyams.com backend requires on every heartbeat
+# (AI_HEARTBEAT_SECRET; ai_server reads it from the environment). Kept outside
+# the repo, readable only by you; the same value is in the VPS's ~/proyams.env.
+HEARTBEAT_ENV="${HEARTBEAT_ENV:-$HOME/.config/pro-yams-ai/heartbeat.env}"
+if [[ -r "$HEARTBEAT_ENV" ]]; then
+  set -a; source "$HEARTBEAT_ENV"; set +a
+else
+  echo "[fleet] warning: $HEARTBEAT_ENV not found -- the backend will reject heartbeats without AI_HEARTBEAT_SECRET." >&2
+fi
 AI_BIN="$AI_DIR/build/src/ai_server/ai_server"
 # Both variants serve Group P models (SS/LS poison-risk inputs): 1v1 tensor V6
 # (dense-DP-only V3/V4 features + Group P) and 2v2 tensor V3. They need a server
