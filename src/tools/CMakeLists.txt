@@ -353,7 +353,8 @@ if(PRO_YAMS_DP_RISK_EXPERIMENT AND NOT PRO_YAMS_DP_DUEL_EXPERIMENT)
   target_include_directories(verify_dp_risk_v3 PRIVATE ${CMAKE_SOURCE_DIR}/src)
 endif()
 
-if(PRO_YAMS_DP_DUEL_EXPERIMENT)
+# Reads the V4 1v1 layout only, so it cannot be built with wider inputs.
+if(PRO_YAMS_DP_DUEL_EXPERIMENT AND NOT PRO_YAMS_POISON_1V1_EXPERIMENT)
   add_executable(export_dp_duel_1v1 export_dp_duel_1v1.cc)
   target_link_libraries(export_dp_duel_1v1 PRIVATE engine solver nlohmann_json::nlohmann_json)
   target_include_directories(export_dp_duel_1v1 PRIVATE ${CMAKE_SOURCE_DIR}/src)

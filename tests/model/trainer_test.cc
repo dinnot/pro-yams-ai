@@ -34,15 +34,20 @@ TEST(TrainerTest, CorrectedRegressionKeepsFiniteTargetsOutsideUnitInterval) {
     }
 }
 
-TEST(TrainerTest, UnclippedRegressionRejectsBCEAndNonfiniteTargets) {
+TEST(TrainerTest, UnclippedRegressionNeedsSigmoidAndFiniteTargets) {
     ModelConfig cfg;
     cfg.input_size = 3;
     cfg.hidden_layers = 1;
     cfg.hidden_width = 4;
-    cfg.output_activation = "sigmoid";
-    cfg.loss_function = "bce";
+    cfg.output_activation = "tanh";
+    cfg.loss_function = "mse";
     cfg.unclipped_regression_targets = true;
     EXPECT_THROW(ModelTrainer(cfg, cpu_device()), std::invalid_argument);
+    // Sigmoid BCE is allowed: BCE with logits is linear in the target, so its
+    // gradient stays (p - target) for targets outside [0, 1].
+    cfg.output_activation = "sigmoid";
+    cfg.loss_function = "bce";
+    EXPECT_NO_THROW(ModelTrainer(cfg, cpu_device()));
     cfg.loss_function = "mse";
     ModelTrainer trainer(cfg, cpu_device());
     const float states[3] = {0, 0, 0};
@@ -209,7 +214,8 @@ TEST(TrainerTest, Overfitting_TinyDataset) {
     std::vector<float>  states(n * kTensorSize);
     std::vector<double> targets(n);
     {
-        auto state_t = torch::rand({n, kTensorSize});
+        // Centred: all-positive inputs this wide can saturate the output at step 1.
+        auto state_t = torch::rand({n, kTensorSize}) - 0.5;
         std::memcpy(states.data(), state_t.data_ptr<float>(),
                     n * kTensorSize * sizeof(float));
     }

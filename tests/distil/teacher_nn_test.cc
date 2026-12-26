@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -130,8 +131,14 @@ TEST(NNTeacherTest, LoadsAndEvaluates2v2V3Teacher) {
     InferenceEngine direct(
         std::shared_ptr<ProYamsNet>(&teacher.model(), [](ProYamsNet*){}),
         torch::kCPU);
+    // The V3 net reads the V3 prefix of the latest (possibly wider) layout.
+    constexpr int kV3 = Yams2v2::kTensorSizeV3;
+    std::vector<float> packed(static_cast<size_t>(n) * kV3);
+    for (int i = 0; i < n; ++i)
+        std::copy_n(tensors.data() + static_cast<size_t>(i) * kT, kV3,
+                    packed.data() + static_cast<size_t>(i) * kV3);
     std::vector<double> evs_direct(n, 0.0);
-    direct.batch_inference(tensors.data(), n, evs_direct.data());
+    direct.batch_inference(packed.data(), n, evs_direct.data());
 
     for (int i = 0; i < n; ++i) {
         EXPECT_NEAR(targets[i], evs_direct[i], 1e-9) << "i=" << i;

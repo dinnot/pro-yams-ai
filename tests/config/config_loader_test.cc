@@ -78,8 +78,8 @@ TEST(ConfigLoader, GameVariant2v2SetsTensorVersionAndPassesValidation) {
 
         const ModelConfig& m = (mode == "distil") ? cfg.distil.student_model : cfg.training.model;
         EXPECT_EQ(m.game_variant, kGameVariant2v2) << "mode=" << mode;
-        EXPECT_EQ(m.tensor_version, kTensorVersionV3) << "mode=" << mode;
-        EXPECT_EQ(m.input_size, Yams2v2::kTensorSizeV3) << "mode=" << mode;
+        EXPECT_EQ(m.tensor_version, latest_tensor_version_for_game(2)) << "mode=" << mode;
+        EXPECT_EQ(m.input_size, Yams2v2::kTensorSize) << "mode=" << mode;
 
         const auto validation = validate_config(cfg);
         EXPECT_TRUE(validation.ok)
