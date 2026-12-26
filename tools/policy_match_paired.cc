@@ -107,6 +107,7 @@ int main(int argc, char** argv) try {
     std::string output, device_name = "cuda";
     int games = 10000, workers = 12, cohort = 16, max_batch = 4096, verify = 0;
     uint64_t seed = 910000000;
+    double turbo_bonus = 0;
     bool turn_coupling=false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -128,6 +129,7 @@ int main(int argc, char** argv) try {
             if(value!="0" && value!="1")throw std::runtime_error("turn-coupling must be 0 or 1");
             turn_coupling=value=="1";
         }
+        else if (arg == "--turbo-bonus") turbo_bonus = std::stod(next());
         else if (arg == "--seed") seed = std::stoull(next());
         else throw std::runtime_error("unknown option " + arg);
     }
@@ -221,6 +223,13 @@ int main(int argc, char** argv) try {
                         }
                         for (int r = 0; r < buffers[g].request_count; ++r)
                             buffers[g].evs[r] = values[sides[g]][offsets[g]+r];
+                        // Experiment: side A values each scoring Turbo placement slightly higher.
+                        if (turbo_bonus != 0 && sides[g] == 0)
+                            for (int r = 0; r < buffers[g].request_count; ++r)
+                                if (buffers[g].requests[r].placement.column == kColTurbo && buffers[g].requests[r].score > 0) {
+                                    const double p = buffers[g].evs[r];
+                                    buffers[g].evs[r] = p + turbo_bonus * p * (1 - p);
+                                }
                         int before = states[g].board.cells_filled;
                         int8_t ls_before[G::kNumPlayers][kNumColumns];
                         int8_t ss_floor_before[kNumColumns];
@@ -277,13 +286,15 @@ int main(int argc, char** argv) try {
     double sum=0, sum_sq=0, margin_sum=0;
     std::ofstream csv(output + ".games.csv");
     if (!csv) throw std::runtime_error("cannot write games CSV");
-    csv << "game,pair,seed,a_seat,margin_a\n";
+    csv << "game,pair,seed,a_seat,margin_a,ls_wipes_a,ls_wipes_b,ls_poisoned_a,ls_poisoned_b\n";
     for (int i=0; i<games; ++i) {
         int m=margins[i];
         wins += m>0; losses += m<0; draws += m==0;
         double result=m>0 ? 1.0 : m<0 ? 0.0 : 0.5;
         sum+=result; sum_sq+=result*result; margin_sum+=m;
-        csv << i << ',' << i/2 << ',' << game_seed(seed,i) << ',' << i%2 << ',' << m << '\n';
+        csv << i << ',' << i/2 << ',' << game_seed(seed,i) << ',' << i%2 << ',' << m << ','
+            << ls_wipes[i][0] << ',' << ls_wipes[i][1] << ','
+            << ls_wipes_poisoned[i][0] << ',' << ls_wipes_poisoned[i][1] << '\n';
     }
     const int pairs=games/2;
     if(pairs<2)throw std::runtime_error("need at least two independent pairs");
@@ -303,7 +314,7 @@ int main(int argc, char** argv) try {
         {"reference_margin_mismatches",reference_mismatches.load()},
         {"max_reference_value_error",max_reference_value_error},
         {"lucky_yams",true}, {"dp_mode","real"}, {"complete",true},
-        {"elapsed_seconds",std::chrono::duration<double>(std::chrono::steady_clock::now()-start_time).count()}};
+        {"turbo_bonus",turbo_bonus}, {"elapsed_seconds",std::chrono::duration<double>(std::chrono::steady_clock::now()-start_time).count()}};
     double wipes[2] = {0, 0}, wiped_value[2] = {0, 0}, poisoned[2] = {0, 0};
     int games_with_wipe[2] = {0, 0};
     for (int i = 0; i < games; ++i)

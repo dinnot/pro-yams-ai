@@ -37,14 +37,22 @@ constexpr int kLowerRow[5]  = {kRowFH, kRowK, kRowSTR, kRowU8, kRowY};// 8..12
 }  // namespace
 
 // ===========================================================================
-// Upper Section DP (Tasks 1 & 4)
+// Upper Section DP (Tasks 1 & 4) — shared kernel for coarse and fine tables
 // ===========================================================================
-void compute_upper_dp(DPTables& dp, const PrecomputedTables& tables) {
+namespace {
+
+template <int NumStates,
+          int (*EncodeFn)(const int8_t[6]),
+          void (*DecodeFn)(int, int8_t[6])>
+void compute_upper_dp_impl(DPBuffer<float>& dp_t1,
+                           DPBuffer<float>& dp_t4,
+                           DPBuffer<float>& dp_t5,
+                           const PrecomputedTables& tables) {
     // Pre-decode every upper sc — done once.
-    std::vector<std::array<int8_t, 6>> Sc_decoded(kDPUpperStates);
-    std::vector<int> ec_count(kDPUpperStates);
-    for (int sc = 0; sc < kDPUpperStates; ++sc) {
-        decode_upper(sc, Sc_decoded[sc].data());
+    std::vector<std::array<int8_t, 6>> Sc_decoded(NumStates);
+    std::vector<int> ec_count(NumStates);
+    for (int sc = 0; sc < NumStates; ++sc) {
+        DecodeFn(sc, Sc_decoded[sc].data());
         int n = 0;
         for (int i = 0; i < 6; ++i) if (Sc_decoded[sc][i] != -1) ++n;
         ec_count[sc] = n;
@@ -56,12 +64,12 @@ void compute_upper_dp(DPTables& dp, const PrecomputedTables& tables) {
     //   Task 4: dp_t4[0][v][sc][S] = (ec==0) ? S+bonus(S) : -inf  (S<=105)
     //           padded region (R>100, S>105) initialised to 0 for cleanliness
     // ----------------------------------------------------------------------
-    for (int sc = 0; sc < kDPUpperStates; ++sc) {
+    for (int sc = 0; sc < NumStates; ++sc) {
         int ec = ec_count[sc];
         for (int v = 0; v < kDPNumVariants; ++v) {
             for (int R = 0; R < kDPUpperRPad; ++R) {
                 float val = (R == 0) ? 1.0f : 0.0f;
-                dp.dp_t1[dp_idx_t1(0, v, sc, R)] = val;
+                dp_t1[dp_idx_t1_for<NumStates>(0, v, sc, R)] = val;
             }
             for (int S = 0; S < kDPUpperSumPad; ++S) {
                 float val, val_sq;
@@ -73,8 +81,8 @@ void compute_upper_dp(DPTables& dp, const PrecomputedTables& tables) {
                 } else {
                     val = kNegInf; val_sq = 0.0f;
                 }
-                dp.dp_t4[dp_idx_t4(0, v, sc, S)] = val;
-                dp.dp_t5[dp_idx_t4(0, v, sc, S)] = val_sq;
+                dp_t4[dp_idx_t4_for<NumStates>(0, v, sc, S)] = val;
+                dp_t5[dp_idx_t4_for<NumStates>(0, v, sc, S)] = val_sq;
             }
         }
     }
@@ -92,18 +100,18 @@ void compute_upper_dp(DPTables& dp, const PrecomputedTables& tables) {
                 auto buf = std::make_unique<UpperBuffers>();
 
                 #pragma omp for schedule(dynamic, 32)
-                for (int sc = 0; sc < kDPUpperStates; ++sc) {
+                for (int sc = 0; sc < NumStates; ++sc) {
                     const int8_t* Sc = Sc_decoded[sc].data();
                     const int ec = ec_count[sc];
 
                     // Infeasible state: not enough turns to fill remaining cells.
                     if (T < ec) {
                         for (int R = 0; R < kDPUpperRPad; ++R)
-                            dp.dp_t1[dp_idx_t1(T, v, sc, R)] = (R == 0) ? 1.0f : 0.0f;
+                            dp_t1[dp_idx_t1_for<NumStates>(T, v, sc, R)] = (R == 0) ? 1.0f : 0.0f;
                         for (int S = 0; S < kDPUpperSumPad; ++S) {
-                            dp.dp_t4[dp_idx_t4(T, v, sc, S)] =
+                            dp_t4[dp_idx_t4_for<NumStates>(T, v, sc, S)] =
                                 (S > kDPUpperSumMax) ? 0.0f : kNegInf;
-                            dp.dp_t5[dp_idx_t4(T, v, sc, S)] = 0.0f;
+                            dp_t5[dp_idx_t4_for<NumStates>(T, v, sc, S)] = 0.0f;
                         }
                         continue;
                     }
@@ -117,7 +125,7 @@ void compute_upper_dp(DPTables& dp, const PrecomputedTables& tables) {
                         int8_t next_Sc[6];
                         std::memcpy(next_Sc, Sc, 6);
                         next_Sc[c] = -1;
-                        next_sc_per[c] = encode_upper(next_Sc);
+                        next_sc_per[c] = EncodeFn(next_Sc);
                     }
 
                     // ====================================================
@@ -130,7 +138,7 @@ void compute_upper_dp(DPTables& dp, const PrecomputedTables& tables) {
                         const bool can_skip = (T > ec);
                         for (int R = 0; R < RP; ++R) {
                             buf->skip[R] = can_skip
-                                ? dp.dp_t1[dp_idx_t1(T - 1, v, sc, R)]
+                                ? dp_t1[dp_idx_t1_for<NumStates>(T - 1, v, sc, R)]
                                 : 0.0f;
                         }
 
@@ -146,7 +154,7 @@ void compute_upper_dp(DPTables& dp, const PrecomputedTables& tables) {
                                 int score = (raw >= Sc[c]) ? raw : 0;
                                 int next_sc_c = next_sc_per[c];
                                 const float* prev =
-                                    &dp.dp_t1[dp_idx_t1(T - 1, v, next_sc_c, 0)];
+                                    &dp_t1[dp_idx_t1_for<NumStates>(T - 1, v, next_sc_c, 0)];
 
                                 #pragma omp simd
                                 for (int R = 0; R < RP; ++R) {
@@ -206,7 +214,7 @@ void compute_upper_dp(DPTables& dp, const PrecomputedTables& tables) {
                         const int n_tr = tables.transition_count[h_empty];
                         const Transition* tr = &tables.all_transitions[
                             tables.transition_offset[h_empty]];
-                        float* dst = &dp.dp_t1[dp_idx_t1(T, v, sc, 0)];
+                        float* dst = &dp_t1[dp_idx_t1_for<NumStates>(T, v, sc, 0)];
                         std::memset(dst, 0, RP * sizeof(float));
                         for (int k = 0; k < n_tr; ++k) {
                             float p = static_cast<float>(tr[k].probability);
@@ -228,8 +236,8 @@ void compute_upper_dp(DPTables& dp, const PrecomputedTables& tables) {
                         const bool can_skip = (T > ec);
                         for (int S = 0; S < SP; ++S) {
                             if (can_skip) {
-                                buf->skip[S]    = dp.dp_t4[dp_idx_t4(T - 1, v, sc, S)];
-                                buf->skip_sq[S] = dp.dp_t5[dp_idx_t4(T - 1, v, sc, S)];
+                                buf->skip[S]    = dp_t4[dp_idx_t4_for<NumStates>(T - 1, v, sc, S)];
+                                buf->skip_sq[S] = dp_t5[dp_idx_t4_for<NumStates>(T - 1, v, sc, S)];
                             } else {
                                 buf->skip[S]    = (S > kDPUpperSumMax) ? 0.0f : kNegInf;
                                 buf->skip_sq[S] = 0.0f;
@@ -249,9 +257,9 @@ void compute_upper_dp(DPTables& dp, const PrecomputedTables& tables) {
                                 int score = (raw >= Sc[c]) ? raw : 0;
                                 int next_sc_c = next_sc_per[c];
                                 const float* prev =
-                                    &dp.dp_t4[dp_idx_t4(T - 1, v, next_sc_c, 0)];
+                                    &dp_t4[dp_idx_t4_for<NumStates>(T - 1, v, next_sc_c, 0)];
                                 const float* prev_sq =
-                                    &dp.dp_t5[dp_idx_t4(T - 1, v, next_sc_c, 0)];
+                                    &dp_t5[dp_idx_t4_for<NumStates>(T - 1, v, next_sc_c, 0)];
 
                                 #pragma omp simd
                                 for (int S = 0; S < SP; ++S) {
@@ -327,8 +335,8 @@ void compute_upper_dp(DPTables& dp, const PrecomputedTables& tables) {
                         const int n_tr = tables.transition_count[h_empty];
                         const Transition* tr = &tables.all_transitions[
                             tables.transition_offset[h_empty]];
-                        float* dst    = &dp.dp_t4[dp_idx_t4(T, v, sc, 0)];
-                        float* dst_sq = &dp.dp_t5[dp_idx_t4(T, v, sc, 0)];
+                        float* dst    = &dp_t4[dp_idx_t4_for<NumStates>(T, v, sc, 0)];
+                        float* dst_sq = &dp_t5[dp_idx_t4_for<NumStates>(T, v, sc, 0)];
                         std::memset(dst,    0, SP * sizeof(float));
                         std::memset(dst_sq, 0, SP * sizeof(float));
                         for (int k = 0; k < n_tr; ++k) {
@@ -347,6 +355,18 @@ void compute_upper_dp(DPTables& dp, const PrecomputedTables& tables) {
             }
         }
     }
+}
+
+}  // namespace
+
+void compute_upper_dp(DPTables& dp, const PrecomputedTables& tables) {
+    compute_upper_dp_impl<kDPUpperStates, encode_upper, decode_upper>(
+        dp.dp_t1, dp.dp_t4, dp.dp_t5, tables);
+}
+
+void compute_upper_dp_fine(DPTables& dp, const PrecomputedTables& tables) {
+    compute_upper_dp_impl<kDPUpperStatesFine, encode_upper_fine, decode_upper_fine>(
+        dp.dp_t1_fine, dp.dp_t4_fine, dp.dp_t5_fine, tables);
 }
 
 // ===========================================================================

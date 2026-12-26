@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <random>
 #include <vector>
 
 #include "engine/board_init.h"
@@ -190,7 +191,12 @@ TEST(TensorTraits, Yams1v1_TensorSizes) {
     EXPECT_EQ(Yams1v1::kGroupGSize, 24);          // 2 * 2 players * 6 cols
     EXPECT_EQ(Yams1v1::kTensorSizeV2, 986 + 24);
 #ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
-    EXPECT_EQ(Yams1v1::kTensorSize, 1424);        // V4 1340 + Group P 84
+    EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionV6), 1424);  // V4 1340 + Group P 84
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+    EXPECT_EQ(Yams1v1::kTensorSize, 1424 + 624);  // V6 + Group R
+#else
+    EXPECT_EQ(Yams1v1::kTensorSize, 1424);
+#endif
     EXPECT_EQ(tensor_size_for_version<Yams1v1>(4), 1340);
 #elif defined(PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT)
     EXPECT_EQ(Yams1v1::kTensorSize, 1356);
@@ -214,12 +220,17 @@ TEST(TensorTraits, Yams2v2_TensorSizes) {
     EXPECT_EQ(Yams2v2::kGroupGSize, 48);          // 2 * 4 players * 6 cols
     EXPECT_EQ(Yams2v2::kTensorSizeV2, 2126 + 48); // + Group G = 2174
     EXPECT_EQ(Yams2v2::kGroupPSize, 168);         // 7 * 4 players * 6 cols
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+    EXPECT_EQ(Yams2v2::kTensorSize, 2342 + 1458); // V3 + Group R
+    EXPECT_EQ(latest_tensor_version_for_game(2), kTensorVersionV4);
+#else
     EXPECT_EQ(Yams2v2::kTensorSize, 2174 + 168);  // latest (V3, + Group P) = 2342
+    EXPECT_EQ(latest_tensor_version_for_game(2), kTensorVersionV3);
+#endif
     EXPECT_EQ(Yams2v2::kNumPairings, 4);
     EXPECT_EQ(tensor_size_for_version<Yams2v2>(kTensorVersionV1), 2126);
     EXPECT_EQ(tensor_size_for_version<Yams2v2>(kTensorVersionV2), 2174);
     EXPECT_EQ(tensor_size_for_version<Yams2v2>(kTensorVersionV3), 2342);
-    EXPECT_EQ(latest_tensor_version_for_game(2), kTensorVersionV3);
 }
 
 // Group G (V2) SS/LS interlock poison features. Built on an otherwise-empty
@@ -350,7 +361,7 @@ TEST_F(TensorRotationTest, GroupP_PoisonRiskFeatures) {
 #ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
 // 1v1 V6: Group P is appended after V4 (V1..V4 offsets unchanged); one opponent.
 TEST_F(TensorRotationTest, GroupP_1v1AppendedAfterV4) {
-    EXPECT_EQ(Yams1v1::kTensorSize, Yams1v1::kTensorSizeV4 + 84);
+    EXPECT_EQ(Yams1v1::kTensorSizeV6, Yams1v1::kTensorSizeV4 + 84);
     EXPECT_EQ(tensor_size_for_version<Yams1v1>(kTensorVersionV4), Yams1v1::kTensorSizeV4);
     auto p_off = [](int ci, int col, int k) {
         return Yams1v1::kTensorSizeV4 + ((ci * kNumColumns) + col) * 7 + k;
@@ -366,5 +377,96 @@ TEST_F(TensorRotationTest, GroupP_1v1AppendedAfterV4) {
     EXPECT_FLOAT_EQ(out[p_off(0, kColDown, 1)], 1.0f / 7.0f);
     EXPECT_FLOAT_EQ(out[p_off(0, kColDown, 2)], 25 / 30.0f * coef);
     EXPECT_FLOAT_EQ(out[p_off(1, kColDown, 4)], p25);          // opponent can poison
+}
+#endif
+
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+#include "engine/legal_moves.h"
+#include "engine/race_features.h"
+
+// Race distances must match the real placement rules: placing on every legal
+// cell of a column at once, cell r becomes legal after exactly the predicted
+// number of rounds. Covers the empty Mid column (opens on 6s / SS only).
+template <typename Traits>
+static void check_race_distances() {
+    std::mt19937 gen(7);
+    for (int col = 0; col < kNumColumns; ++col) {
+        for (int trial = 0; trial < 200; ++trial) {
+            BoardStateT<Traits> board{};
+            for (auto& player : board.cells)
+                for (auto& column : player)
+                    for (auto& cell : column) cell = kCellEmpty;
+            GameContextT<Traits> ctx{};
+            auto legal = [&](const BoardStateT<Traits>& b) {
+                rebuild_legal_placements<Traits>(0, b, ctx);
+                std::vector<int> rows;
+                for (int i = 0; i < ctx.legal_all[0].count; ++i)
+                    if (ctx.legal_all[0].placements[i].column == col) rows.push_back(ctx.legal_all[0].placements[i].row);
+                return rows;
+            };
+            const int fill = trial % kNumRows;  // trials 0, 13, ...: empty column
+            for (int i = 0; i < fill; ++i) {
+                const auto rows = legal(board);
+                board.cells[0][col][rows[gen() % rows.size()]] = 1;
+            }
+            auto grown = board;
+            for (int round = 0;; ++round) {
+                const auto rows = legal(grown);
+                if (rows.empty()) break;
+                for (int row : rows)
+                    ASSERT_EQ(race_features::cells_before_legal<Traits>(board, 0, col, row), round)
+                        << "col " << col << " row " << row << " filled " << fill;
+                for (int row : rows) grown.cells[0][col][row] = 1;
+            }
+        }
+    }
+}
+TEST(RaceFeatures, DistancesMatchPlacementRules1v1) { check_race_distances<Yams1v1>(); }
+TEST(RaceFeatures, DistancesMatchPlacementRules2v2) { check_race_distances<Yams2v2>(); }
+#endif
+
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+// One open Turbo 6s each and P0 just placed: the rest play in the order 1,2,3,0.
+TEST(RaceFeatures, LastTurnFollowsSeatOrder) {
+    BoardStateT<Yams2v2> board{};
+    for (int p = 0; p < 4; ++p) board.cells[p][kColTurbo][kRow6s] = kCellEmpty;
+    const race_features::Seats seats{0, {1, 1, 1, 1}};
+    const int rank[4] = {3, 0, 1, 2};
+    for (int p = 0; p < 4; ++p) {
+        double ahead[4];
+        race_features::rivals_ahead<Yams2v2>(board, seats, p, kColTurbo, kRow6s, ahead);
+        for (int k = 0; k < 4; ++k) EXPECT_NEAR(ahead[k], k == rank[p] ? 1.0 : 0.0, 1e-6) << p << " " << k;
+    }
+}
+
+// Many turns left, everyone equally close: nearly equal chances of every rank,
+// earlier seats slightly ahead, and probabilities stay consistent.
+TEST(RaceFeatures, EqualPlayersShareRanksEvenly) {
+    BoardStateT<Yams2v2> board{};
+    for (int p = 0; p < 4; ++p) board.cells[p][kColTurbo][kRow6s] = kCellEmpty;
+    const race_features::Seats seats{2, {70, 70, 70, 70}};
+    double mean[4];
+    for (int p = 0; p < 4; ++p) {
+        double ahead[4], sum = 0;
+        race_features::rivals_ahead<Yams2v2>(board, seats, p, kColTurbo, kRow6s, ahead);
+        mean[p] = 0;
+        for (int k = 0; k < 4; ++k) { EXPECT_NEAR(ahead[k], 0.25, 0.04); sum += ahead[k]; mean[p] += k * ahead[k]; }
+        EXPECT_NEAR(sum, 1.0, 1e-6);
+    }
+    EXPECT_NEAR(mean[0] + mean[1] + mean[2] + mean[3], 6.0, 0.01);  // ranks 0+1+2+3
+    EXPECT_LT(mean[3], mean[0]);  // P3 plays next; then P0, P1, P2
+    EXPECT_LT(mean[0], mean[1]);
+    EXPECT_LT(mean[1], mean[2]);
+}
+
+// Only one player's score is uncertain (sd 20, coefficient 10, no crush): both
+// of their duels move together, so the team sd is 400, not 200*sqrt(2).
+TEST(RaceFeatures, TeamVarianceCountsSharedPlayers) {
+    const double raw[4] = {400, 0, 0, 0};
+    const double duel[4] = {40000, 40000, 0, 0};  // pairings (0,1) (0,3) (2,1) (2,3)
+    EXPECT_NEAR(std::sqrt(race_features::team_variance<Yams2v2>(duel, raw)), 400.0, 1e-9);
+    // All equal: Var(2(x0+x2) - 2(x1+x3)) = 16 V, each duel 2 V.
+    const double same[4] = {1, 1, 1, 1}, each[4] = {2, 2, 2, 2};
+    EXPECT_NEAR(race_features::team_variance<Yams2v2>(each, same), 16.0, 1e-9);
 }
 #endif

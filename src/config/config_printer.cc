@@ -12,6 +12,7 @@ const char* td_mode_str(TDMode m) {
         case TDMode::kMarginMC: return "margin_mc";
         case TDMode::kMC:       return "mc";
         case TDMode::kMCControl: return "mc_control";
+        case TDMode::kTDLambdaControl: return "tdlambda_control";
         case TDMode::kTD0:      return "td0";
         case TDMode::kTDLambda: return "tdlambda";
     }

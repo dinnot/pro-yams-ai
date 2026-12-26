@@ -5,12 +5,58 @@
 #endif
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
 #include <cassert>
 #include <cmath>
 #include <cstring>
 #include <vector>
 
 #include "engine/game_traits.h"
+
+namespace {
+// Target-noise monitor for tdlambda_control: RMS distance between each target
+// and the playing network's own value of that afterstate, with and without the
+// luck correction, over successive windows. The corrected figure is a live
+// self-consistency gauge (lower = better value function); it is not strength.
+std::mutex g_noise_mutex;
+
+void report_target_noise(long long n, double corrected, double plain) {
+    static long long total = 0, window = 0;
+    static double sum_corrected = 0, sum_plain = 0;
+    std::lock_guard<std::mutex> lock(g_noise_mutex);
+    total += n; window += n; sum_corrected += corrected; sum_plain += plain;
+    if (window < (1LL << 21)) return;
+    std::fprintf(stderr, "[targets] samples %lld  window rms: corrected %.5f  plain %.5f\n", total,
+                 std::sqrt(sum_corrected / window), std::sqrt(sum_plain / window));
+    window = 0; sum_corrected = sum_plain = 0;
+}
+
+// PRO_YAMS_LUCK_AUDIT=1: is the subtracted luck really zero on average? Mean of
+// (realized - expected) from the mover's view, overall / by game third, and of
+// (plain - corrected target) for afterstates that leave the mover's Large Sum
+// exposed (Group G feature > 0 in some column).
+void luck_audit(double luck, double plain_minus_corrected_t0, bool t0, const float* x, int idx, int len) {
+    static const bool on = std::getenv("PRO_YAMS_LUCK_AUDIT") != nullptr;
+    if (!on) return;
+    static std::mutex m;
+    static double n[6]{}, sum[6]{}, sq[6]{};
+    auto add = [&](int k, double v) { n[k] += 1; sum[k] += v; sq[k] += v * v; };
+    const double diff = t0 ? plain_minus_corrected_t0 : -plain_minus_corrected_t0;
+    bool exposed = false;
+    for (int c = 0; c < 6; ++c) exposed |= x[Yams1v1::kTensorSizeV1 + 2 * c] > 0;
+    std::lock_guard<std::mutex> lock(m);
+    add(0, luck); add(1 + std::min(2, 3 * idx / len), luck); add(4, diff); if (exposed) add(5, diff);
+    if (static_cast<long long>(n[0]) % (1LL << 21) == 0) {
+        const char* name[6] = {"luck all", "luck early", "luck middle", "luck late", "plain-corrected all", "plain-corrected LS exposed"};
+        for (int k = 0; k < 6; ++k) {
+            const double mean = sum[k] / n[k], sd = std::sqrt(std::max(0.0, sq[k] / n[k] - mean * mean));
+            std::fprintf(stderr, "[audit] %-27s n %.0f mean %+.6f se(indep) %.6f\n", name[k], n[k], mean, sd / std::sqrt(n[k]));
+        }
+    }
+}
+}  // namespace
 
 template <typename Traits>
 int extract_training_samples(const GameInstanceT<Traits>& game,
@@ -54,6 +100,9 @@ int extract_training_samples(const GameInstanceT<Traits>& game,
         corrected_targets = chance_return_experiment::afterstate_targets(controls, game.result);
     }
 
+    if (td_mode == TDMode::kTDLambdaControl && (use_margin || use_pbrs))
+        throw std::invalid_argument("tdlambda_control requires unshaped probability outcomes");
+
     const double terminal_p0 = use_margin
         ? std::tanh(static_cast<double>(game.final_duel_margin) / margin_scale)
         : game.result;
@@ -90,7 +139,46 @@ int extract_training_samples(const GameInstanceT<Traits>& game,
     // environment transitions. Their values come from a different network, so
     // the recursion bootstraps only from the next KEPT step; the terminal
     // closes the tail. With no excluded side this is the recursion above.
+    //
+    // kTDLambdaControl: same recursion with the dice luck of every future turn
+    // removed. For turn j let v_j be the exact pre-roll expectation and r_j the
+    // value of the afterstate actually chosen, both from the network that
+    // played the turn: E[r_j - v_j] = 0 under its greedy policy, whatever the
+    // network's accuracy. So
+    //     g[i] = v_k + lambda (g[k] - r_k) - sum_{excluded j in (i,k)} (r_j - v_j)
+    // has the same expectation as TD(lambda) and only Bellman errors as noise.
     std::vector<double> g_team0;
+    if (td_mode == TDMode::kTDLambdaControl && traj_len > 0) {
+        g_team0.resize(traj_len);
+        double noise_corrected = 0.0, noise_plain = 0.0, plain_next = terminal_p0, plain_all = terminal_p0;
+        long long noise_n = 0;
+        double g_next = terminal_p0;  // target seen from just before the next turn
+        for (int idx = traj_len - 1; idx >= 0; --idx) {
+            g_team0[idx] = g_next;
+            const TrajectoryStepT<Traits>& s = game.trajectory[idx];
+            if (!s.chance_control_valid || s.is_exploratory)
+                throw std::invalid_argument("tdlambda_control requires valid greedy turn controls");
+            const bool t0 = Traits::are_teammates(s.player, 0);
+            const double v = t0 ? s.value : 1.0 - s.value;
+            const double r = t0 ? s.chance_realized_value : 1.0 - s.chance_realized_value;
+            const bool frozen = exclude_player >= 0 &&
+                                Traits::are_teammates(s.player, exclude_player);
+            luck_audit(s.chance_realized_value - s.value,
+                       plain_all - g_team0[idx], t0, s.tensor, idx, traj_len);
+            plain_all = (1.0 - td_lambda) * v + td_lambda * plain_all;
+            if (!frozen) {
+                noise_corrected += (g_team0[idx] - r) * (g_team0[idx] - r);
+                noise_plain += (plain_next - r) * (plain_next - r);
+                plain_next = (1.0 - td_lambda) * v + td_lambda * plain_next;
+                ++noise_n;
+            }
+            // A frozen opponent's turn only contributes its luck; its values
+            // must not be bootstrapped into our targets.
+            g_next = frozen ? g_team0[idx] - (r - v)
+                            : v + td_lambda * (g_team0[idx] - r);
+        }
+        report_target_noise(noise_n, noise_corrected, noise_plain);
+    }
     if (td_mode == TDMode::kTDLambda && traj_len > 0) {
         g_team0.resize(traj_len);
         auto excluded = [&](int idx) {
@@ -172,6 +260,7 @@ int extract_training_samples(const GameInstanceT<Traits>& game,
             break;
         }
 
+        case TDMode::kTDLambdaControl:
         case TDMode::kTDLambda: {
             const double g = g_team0[i];
             target = Traits::are_teammates(my_player, 0) ? g : flip(g);
@@ -185,7 +274,7 @@ int extract_training_samples(const GameInstanceT<Traits>& game,
             target += step.pbrs_reward;
         }
 
-        if (td_mode == TDMode::kMCControl || td_mode == TDMode::kMarginMC) {
+        if (uses_chance_controls(td_mode) || td_mode == TDMode::kMarginMC) {
             samples[out].target = target;  // Finite corrected observations must not be clipped.
         } else if (use_margin) {
             samples[out].target = std::max(-1.0, std::min(1.0, target));

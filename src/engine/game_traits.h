@@ -58,7 +58,13 @@ struct Yams1v1 {
     static constexpr int kGroupPSize   = 0;
 #endif
     static constexpr int kTensorSizeV6 = kTensorSizeV4 + 7 * kNumPlayers * 6;  // 1424
-#ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
+    // Group R (race / fine thresholds, engine/race_features.h):
+    // N*6*38 + pairings*6*15 + N*6*6 + 6.
+    static constexpr int kGroupRSize   = 2 * 6 * 38 + 6 * 15 + 2 * 6 * 6 + 6;  // 624
+    static constexpr int kTensorSizeV7 = kTensorSizeV6 + kGroupRSize;          // 2048
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+    static constexpr int kTensorSize   = kTensorSizeV7;
+#elif defined(PRO_YAMS_POISON_1V1_EXPERIMENT)
     static constexpr int kTensorSize   = kTensorSizeV6;
 #elif defined(PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT)
     static constexpr int kTensorSize = kTensorSizeV5;
@@ -106,7 +112,14 @@ struct Yams2v2 {
     // per-player × col × 7 (tensor.cc).
     static constexpr int kGroupPSize   = 7 * kNumPlayers * 6;          // 168
     static constexpr int kTensorSizeV3 = kTensorSizeV2 + kGroupPSize;  // 2342
+    // Group R: as 1v1 plus team totals per column x tier x 2.
+    static constexpr int kGroupRSize   = 4 * 6 * 38 + 4 * 6 * 15 + 4 * 6 * 6 + 6 + 36;  // 1458
+    static constexpr int kTensorSizeV4 = kTensorSizeV3 + kGroupRSize;                   // 3800
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+    static constexpr int kTensorSize   = kTensorSizeV4;                // latest
+#else
     static constexpr int kTensorSize   = kTensorSizeV3;                // latest
+#endif
     static constexpr int kNumPairings = 4;
 
     // Canonical view (relative to active player): canonical[0]=Active,
@@ -150,7 +163,10 @@ constexpr int kTensorVersionV3     = 3;   // 1v1: experimental DP risk features;
 constexpr int kTensorVersionV4     = 4;   // experimental 1v1 integrated duel moments
 constexpr int kTensorVersionV5 = 5;  // exact one-turn high-score flexibility
 constexpr int kTensorVersionV6 = 6;  // 1v1: V4 + Group P poison risk (no V5)
-#ifdef PRO_YAMS_POISON_1V1_EXPERIMENT
+constexpr int kTensorVersionV7 = 7;  // 1v1: V6 + Group R race inputs
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+constexpr int kTensorVersionLatest = kTensorVersionV7;
+#elif defined(PRO_YAMS_POISON_1V1_EXPERIMENT)
 constexpr int kTensorVersionLatest = kTensorVersionV6;
 #elif defined(PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT)
 constexpr int kTensorVersionLatest = kTensorVersionV5;
@@ -163,14 +179,24 @@ constexpr int kTensorVersionLatest = kTensorVersionV2;
 #endif
 
 constexpr int latest_tensor_version_for_game(int game_variant) {
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+    return game_variant == 2 ? kTensorVersionV4 : kTensorVersionLatest;
+#else
     return game_variant == 2 ? kTensorVersionV3 : kTensorVersionLatest;
+#endif
 }
 
 /// Number of leading columns occupied by `version`'s layout for this variant.
 /// Versions at/above the latest map to the full current size.
 template <typename Traits>
 constexpr int tensor_size_for_version(int version) {
+    if constexpr (Traits::kNumPlayers == 4) {
+        if (version == kTensorVersionV3) return Traits::kTensorSizeV3;
+    }
     if constexpr (Traits::kNumPlayers == 2) {
+        if (version == kTensorVersionV6)
+            return Traits::kTensorSize < Traits::kTensorSizeV6
+                ? Traits::kTensorSize : Traits::kTensorSizeV6;
         if (version == kTensorVersionV5)
             return Traits::kTensorSize < Traits::kTensorSizeV5
                 ? Traits::kTensorSize : Traits::kTensorSizeV5;
@@ -205,7 +231,7 @@ constexpr bool is_compatible_tensor_layout(int tensor_version, int input_size) {
     if constexpr (Traits::kNumPlayers == 2) {
         // 1v1 V5 (turn flexibility) and V6 (Group P) are incompatible sibling
         // branches off V4 — neither is a prefix of the other.
-        if (kLatestVersion == kTensorVersionV6 && tensor_version == kTensorVersionV5) {
+        if (kLatestVersion >= kTensorVersionV6 && tensor_version == kTensorVersionV5) {
             return false;
         }
         if (kLatestVersion == kTensorVersionV5 && tensor_version == kTensorVersionV6) {

@@ -25,8 +25,9 @@ ModelTrainer::ModelTrainer(const ModelConfig& config, torch::Device device)
     if ((config.loss_function == "margin_ce") != (config.architecture == "margin_distribution"))
         throw std::invalid_argument("margin_ce and margin_distribution must be used together");
     if (config.unclipped_regression_targets &&
-        (config.loss_function != "mse" || config.output_activation != "sigmoid"))
-        throw std::invalid_argument("unclipped returns require sigmoid MSE regression");
+        ((config.loss_function != "mse" && config.loss_function != "bce") ||
+         config.output_activation != "sigmoid"))
+        throw std::invalid_argument("unclipped returns require a sigmoid model with MSE or BCE");
     if (!std::isfinite(config.auxiliary_duel_weight) || config.auxiliary_duel_weight < 0 ||
         (config.auxiliary_duel_weight > 0 && (config.game_variant != kGameVariant1v1 ||
           config.output_activation != "sigmoid" || config.loss_function != "bce")))

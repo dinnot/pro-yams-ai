@@ -10,14 +10,32 @@
 // Internal index helpers — shared between dp_tables.cc and DP compute units.
 // ---------------------------------------------------------------------------
 
-inline std::size_t dp_idx_t1(int T, int v, int sc, int R) {
+template <int NumStates>
+inline std::size_t dp_idx_t1_for(int T, int v, int sc, int R) {
     return ((static_cast<std::size_t>(T) * kDPNumVariants + v)
-                * kDPUpperStates + sc) * kDPUpperRPad + R;
+                * NumStates + sc) * kDPUpperRPad + R;
+}
+
+template <int NumStates>
+inline std::size_t dp_idx_t4_for(int T, int v, int sc, int S) {
+    return ((static_cast<std::size_t>(T) * kDPNumVariants + v)
+                * NumStates + sc) * kDPUpperSumPad + S;
+}
+
+inline std::size_t dp_idx_t1(int T, int v, int sc, int R) {
+    return dp_idx_t1_for<kDPUpperStates>(T, v, sc, R);
 }
 
 inline std::size_t dp_idx_t4(int T, int v, int sc, int S) {
-    return ((static_cast<std::size_t>(T) * kDPNumVariants + v)
-                * kDPUpperStates + sc) * kDPUpperSumPad + S;
+    return dp_idx_t4_for<kDPUpperStates>(T, v, sc, S);
+}
+
+inline std::size_t dp_idx_t1_fine(int T, int v, int sc, int R) {
+    return dp_idx_t1_for<kDPUpperStatesFine>(T, v, sc, R);
+}
+
+inline std::size_t dp_idx_t4_fine(int T, int v, int sc, int S) {
+    return dp_idx_t4_for<kDPUpperStatesFine>(T, v, sc, S);
 }
 
 inline std::size_t dp_idx_mid(int T, int v, int sc) {

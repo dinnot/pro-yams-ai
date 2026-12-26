@@ -30,6 +30,13 @@ void build_Sc(int p, int col, const BoardStateT<Traits>& board,
               int8_t Sc_U[6], int8_t Sc_M[3], int8_t Sc_L[5],
               int& EU, int& EM, int& EL);
 
+// Build only the fine upper-section Sc_U[] array (adding 3-of-a-kind buckets
+// 9/12/15/18 on rows 3s-6s) for a column from the live board state.
+template <typename Traits>
+void build_Sc_upper_fine(int p, int col, const BoardStateT<Traits>& board,
+                         const GameContextT<Traits>& ctx,
+                         int8_t Sc_U[6]);
+
 // Apportion T turns across upper/middle/lower DP queries proportional to
 // the count of empty cells in each section.
 void apportion_turns(int T, int EU, int EM, int EL,

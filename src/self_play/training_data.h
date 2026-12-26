@@ -14,8 +14,15 @@ enum class TDMode {
     kTDLambda,  // Exponential blending of n-step returns
     kMC,        // Monte Carlo: use actual game outcome
     kMCControl, // Full outcome minus future greedy-policy chance controls
+    kTDLambdaControl, // TD(lambda) with each future turn's dice luck removed (greedy policy)
     kMarginMC   // Actual terminal signed duel margin, for distributional CE
 };
+
+// Modes that need each turn's exact pre-roll expectation AND realized
+// afterstate value from the same greedy policy.
+constexpr bool uses_chance_controls(TDMode m) {
+    return m == TDMode::kMCControl || m == TDMode::kTDLambdaControl;
+}
 
 // ---------------------------------------------------------------------------
 // TrainingSampleT<Traits> — one (state, target) pair for supervised training.

@@ -18,6 +18,9 @@
 #ifdef PRO_YAMS_DP_DUEL_EXPERIMENT
 #include "engine/dp_duel_moments.h"
 #endif
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+#include "engine/race_features.h"
+#endif
 
 // ---------------------------------------------------------------------------
 // Existing helpers
@@ -231,6 +234,9 @@ struct PCData {
     float risk_mu[3]{};
     float risk_var[3]{};
 #endif
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+    race_features::Column race;
+#endif
 };
 
 template <typename Traits>
@@ -238,7 +244,11 @@ static void compute_pc_data(const BoardStateT<Traits>& board,
                             const GameContextT<Traits>& ctx,
                             int p, int col, int player_filled,
                             const PrecomputedTables& tables,
-                            PCData& d) {
+                            PCData& d
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+                            , const race_features::Seats* seats
+#endif
+                            ) {
     const DPTables& dp = tables.dp_tables;
     const bool dp_ready = !dp.dp_t1.empty() || dp.distilled != nullptr;
 #ifdef PRO_YAMS_DP_RISK_EXPERIMENT
@@ -324,6 +334,9 @@ static void compute_pc_data(const BoardStateT<Traits>& board,
     int e_idx = 0;
     int f_idx = 0;
     float eu_min = 0, em_min = 0, el_min = 0;
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+    race_features::Sections race_in{};
+#endif
 
     for (int ti = 0; ti < 3; ++ti) {
         int T = Ts[ti];
@@ -337,6 +350,11 @@ static void compute_pc_data(const BoardStateT<Traits>& board,
             e_idx += 6;
             for(int i=0; i<5; ++i) d.grp_F[f_idx + i] = d.grp_F[f_idx - 5 + i];
             f_idx += 5;
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+            race_in.turns_upper[ti] = race_in.turns_upper[ti-1];
+            race_in.p_mid[ti] = race_in.p_mid[ti-1]; race_in.p_low[ti] = race_in.p_low[ti-1];
+            race_in.ev_ml[ti] = race_in.ev_ml[ti-1]; race_in.var_ml[ti] = race_in.var_ml[ti-1];
+#endif
             continue;
         }
 
@@ -381,6 +399,15 @@ static void compute_pc_data(const BoardStateT<Traits>& board,
                 d.risk_var[ti] = vu + vm + vl;
             }
 #endif
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+            race_in.turns_upper[ti] = TU;
+            race_in.p_mid[ti] = std::min(1.0f, std::max(0.0f, p_mid));
+            race_in.p_low[ti] = std::min(1.0f, std::max(0.0f, p_low));
+            race_in.ev_ml[ti] = mu_m + mu_l;
+            race_in.var_ml[ti] =
+                (ev_mid > -1e10f ? std::max(0.0f, get_middle_ev_sq(dp, v, Sc_M, TM) - ev_mid*ev_mid) : 0.0f) +
+                (ev_low > -1e10f ? std::max(0.0f, get_lower_ev_sq (dp, v, Sc_L, TL) - ev_low*ev_low) : 0.0f);
+#endif
             float p_up_60 = get_upper_prob(dp, v, Sc_U, TU, R_clean);
 
             d.grp_F[f_idx++] = std::min(1.0f, std::max(0.0f, p_mid));
@@ -407,6 +434,17 @@ static void compute_pc_data(const BoardStateT<Traits>& board,
         if (cv > 0) filled_score += cv;
     }
     d.e_raw = eu_min + em_min + el_min + static_cast<float>(filled_score);
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+    // A Large Sum whose Small Sum can no longer stay below it is worth nothing.
+    {
+        const int ls = board.cells[p][col][kRowLS];
+        const bool ls_doomed = ls != kCellEmpty && ls > 0 &&
+            board.cells[p][col][kRowSS] == kCellEmpty &&
+            std::max<int>(20, ctx.golden_max[col][kRowSS]) >= ls;
+        race_in.filled_lower = static_cast<float>(filled_score - (ls_doomed ? ls : 0));
+        race_features::compute<Traits>(board, ctx, *seats, p, col, tables, race_in, d.race);
+    }
+#endif
 #ifdef PRO_YAMS_DP_RISK_EXPERIMENT
     for (int ti = 0; ti < 3; ++ti) {
         d.risk_mu[ti] += static_cast<float>(filled_score);
@@ -522,6 +560,68 @@ static void write_group_p(const BoardStateT<Traits>& board, const GameContextT<T
     }
 }
 
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+template <typename Traits>
+struct RaceDuels { race_features::Duel d[6][Traits::kNumPairings]; };
+
+template <typename Traits>
+static void compute_race_duels(const PCData pc[Traits::kNumPlayers][6], int col, int coefficient,
+                               RaceDuels<Traits>& out) {
+    for (int pi = 0; pi < Traits::kNumPairings; ++pi)
+        out.d[col][pi] = race_features::duel(pc[Traits::kCanonicalPairingT0[pi]][col].race,
+                                             pc[Traits::kCanonicalPairingT1[pi]][col].race, coefficient);
+}
+
+// Group R — layout in engine/race_features.h.
+template <typename Traits>
+static void write_group_r(const BoardStateT<Traits>& board, const PCData pc[Traits::kNumPlayers][6],
+                          const RaceDuels<Traits>* cached, float* out, int& idx) {
+    static_assert(race_features::size<Traits>() == Traits::kGroupRSize);
+    RaceDuels<Traits> local;
+    if (!cached) {
+        for (int c = 0; c < kNumColumns; ++c)
+            compute_race_duels<Traits>(pc, c, board.coefficients[c], local);
+        cached = &local;
+    }
+    for (int ci = 0; ci < Traits::kNumPlayers; ++ci)
+        for (int c = 0; c < kNumColumns; ++c)
+            for (float v : pc[ci][c].race.f) out[idx++] = v;
+    double team_mean[6][3]{}, team_var[6][3]{};
+    for (int pi = 0; pi < Traits::kNumPairings; ++pi)
+        for (int c = 0; c < kNumColumns; ++c) {
+            const auto& d = cached->d[c][pi];
+            for (float v : d.f) out[idx++] = v;
+            for (int t = 0; t < 3; ++t) team_mean[c][t] += d.mean[t];
+        }
+    for (int c = 0; c < kNumColumns; ++c)
+        for (int t = 0; t < 3; ++t) {
+            double duel_var[Traits::kNumPairings], raw_var[Traits::kNumPlayers];
+            for (int pi = 0; pi < Traits::kNumPairings; ++pi) duel_var[pi] = cached->d[c][pi].var[t];
+            for (int ci = 0; ci < Traits::kNumPlayers; ++ci) raw_var[ci] = pc[ci][c].race.var[t];
+            team_var[c][t] = race_features::team_variance<Traits>(duel_var, raw_var);
+        }
+    for (int ci = 0; ci < Traits::kNumPlayers; ++ci)
+        for (int c = 0; c < kNumColumns; ++c)
+            for (int t = 0; t < 3; ++t) {
+                out[idx++] = pc[ci][c].race.mu[t] / 1000.0f;
+                out[idx++] = std::sqrt(pc[ci][c].race.var[t]) / 1000.0f;
+            }
+    constexpr double kScale = 60000.0 * Traits::kPlayersPerTeam;
+    for (int t = 0; t < 3; ++t) {
+        double m = 0, v = 0;
+        for (int c = 0; c < kNumColumns; ++c) { m += team_mean[c][t]; v += team_var[c][t]; }
+        out[idx++] = static_cast<float>(std::tanh(m / kScale));
+        out[idx++] = static_cast<float>(std::tanh(std::sqrt(v) / kScale));
+    }
+    if constexpr (Traits::kPlayersPerTeam > 1)
+        for (int c = 0; c < kNumColumns; ++c)
+            for (int t = 0; t < 3; ++t) {
+                out[idx++] = static_cast<float>(std::tanh(team_mean[c][t] / 30000));
+                out[idx++] = static_cast<float>(std::tanh(std::sqrt(team_var[c][t]) / 30000));
+            }
+}
+#endif
+
 template <typename Traits>
 static void write_tensor_from_pc(const BoardStateT<Traits>& board, int player,
                                  const GameContextT<Traits>& ctx,
@@ -529,6 +629,9 @@ static void write_tensor_from_pc(const BoardStateT<Traits>& board, int player,
                                  const ProbabilityTables& probs
 #ifdef PRO_YAMS_DP_DUEL_EXPERIMENT
                                  , const DuelPCData* duel_cache = nullptr
+#endif
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+                                 , const RaceDuels<Traits>* race_duels = nullptr
 #endif
                                  ) {
     int canonical[Traits::kNumPlayers];
@@ -846,6 +949,9 @@ static void write_tensor_from_pc(const BoardStateT<Traits>& board, int player,
     if constexpr (std::is_same_v<Traits, Yams1v1>)
         write_group_p<Traits>(board, ctx, canonical, probs, out, idx);
 #endif
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+    write_group_r<Traits>(board, pc, race_duels, out, idx);
+#endif
 #ifdef PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT
     if constexpr (std::is_same_v<Traits,Yams1v1>) assert(idx==Traits::kTensorSizeV4);
     else
@@ -864,12 +970,21 @@ void generate_tensor(const BoardStateT<Traits>& board,
     PCData pc[Traits::kNumPlayers][6];
     int canonical[Traits::kNumPlayers];
     make_canonical_order<Traits>(player, canonical);
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+    race_features::Seats seats{player, {}};
+    for (int p = 0; p < Traits::kNumPlayers; ++p)
+        seats.left[p] = Traits::kCellsPerSheet - count_filled_cells<Traits>(board, p);
+#endif
 
     for (int ci = 0; ci < Traits::kNumPlayers; ++ci) {
         const int p = canonical[ci];
         const int player_filled = count_filled_cells<Traits>(board, p);
         for (int col = 0; col < kNumColumns; ++col) {
-            compute_pc_data<Traits>(board, ctx, p, col, player_filled, tables, pc[ci][col]);
+            compute_pc_data<Traits>(board, ctx, p, col, player_filled, tables, pc[ci][col]
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+                                    , &seats
+#endif
+                                    );
         }
     }
 
@@ -905,11 +1020,20 @@ void generate_tensor_batch(const BoardStateT<Traits>& board,
     }
     // Active player gains one filled cell after the placement.
     filled[0] += 1;
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+    race_features::Seats seats{player, {}};
+    for (int ci = 0; ci < Traits::kNumPlayers; ++ci)
+        seats.left[canonical[ci]] = Traits::kCellsPerSheet - filled[ci];
+#endif
 
     for (int ci = 0; ci < Traits::kNumPlayers; ++ci) {
         const int p = canonical[ci];
         for (int col = 0; col < kNumColumns; ++col) {
-            compute_pc_data<Traits>(board, ctx, p, col, filled[ci], tables, base_pc[ci][col]);
+            compute_pc_data<Traits>(board, ctx, p, col, filled[ci], tables, base_pc[ci][col]
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+                                    , &seats
+#endif
+                                    );
         }
     }
 
@@ -919,6 +1043,11 @@ void generate_tensor_batch(const BoardStateT<Traits>& board,
     if constexpr (std::is_same_v<Traits, Yams1v1>)
         for (int c = 0; c < 6; ++c)
             duel_cache[c] = compute_duel_pc(base_pc[0][c], base_pc[1][c], board.coefficients[c]);
+#endif
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+    RaceDuels<Traits> race_duels;
+    for (int c = 0; c < kNumColumns; ++c)
+        compute_race_duels<Traits>(base_pc, c, board.coefficients[c], race_duels);
 #endif
 
     for (int i = 0; i < request_count; ++i) {
@@ -955,7 +1084,11 @@ void generate_tensor_batch(const BoardStateT<Traits>& board,
         for (int ci = 0; ci < Traits::kNumPlayers; ++ci) {
             const int p_other = canonical[ci];
             compute_pc_data<Traits>(board_clone, ctx_clone, p_other, col,
-                                    filled[ci], tables, base_pc[ci][col]);
+                                    filled[ci], tables, base_pc[ci][col]
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+                                    , &seats
+#endif
+                                    );
         }
 
 #ifdef PRO_YAMS_DP_DUEL_EXPERIMENT
@@ -963,11 +1096,18 @@ void generate_tensor_batch(const BoardStateT<Traits>& board,
         if constexpr (std::is_same_v<Traits, Yams1v1>)
             duel_cache[col] = compute_duel_pc(base_pc[0][col], base_pc[1][col], board.coefficients[col]);
 #endif
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+        const RaceDuels<Traits> saved_race = race_duels;
+        compute_race_duels<Traits>(base_pc, col, board.coefficients[col], race_duels);
+#endif
         write_tensor_from_pc<Traits>(board_clone, player, ctx_clone, base_pc,
                                      out + static_cast<ptrdiff_t>(i) * Traits::kTensorSize,
                                      tables.prob_tables
 #ifdef PRO_YAMS_DP_DUEL_EXPERIMENT
                                      , duel_cache
+#endif
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+                                     , &race_duels
 #endif
                                      );
 #ifdef PRO_YAMS_TURN_FLEXIBILITY_EXPERIMENT
@@ -978,6 +1118,9 @@ void generate_tensor_batch(const BoardStateT<Traits>& board,
 #endif
 #ifdef PRO_YAMS_DP_DUEL_EXPERIMENT
         duel_cache[col] = saved_duel;
+#endif
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+        race_duels = saved_race;
 #endif
 
         for (int ci = 0; ci < Traits::kNumPlayers; ++ci) {

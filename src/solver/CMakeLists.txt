@@ -1,6 +1,7 @@
 # Solver library — depends on engine only (no ML).
 add_library(solver STATIC
     precomputed_tables.cc
+    race_tables.cc
     solver.cc
     dp_tables.cc
     dp_tables_compute.cc
@@ -31,3 +32,9 @@ add_library(dp_tables_distilled STATIC
 )
 target_include_directories(dp_tables_distilled PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(dp_tables_distilled PUBLIC solver ${TORCH_LIBRARIES})
+
+# tensor.cc (engine) calls the race tables and DP queries (solver): declare the
+# static-library cycle so CMake repeats both archives on the link line.
+if(PRO_YAMS_RACE_EXPERIMENT)
+    target_link_libraries(engine PUBLIC solver)
+endif()

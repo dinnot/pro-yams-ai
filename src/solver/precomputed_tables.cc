@@ -277,6 +277,10 @@ void init_precomputed_tables(PrecomputedTables& tables) {
             init_dp_tables(tables.dp_tables, tables, target);
             std::fprintf(stderr, "[pro_yams] DP cache written.\n");
         }
+
+#ifdef PRO_YAMS_RACE_EXPERIMENT
+        init_dp_fine_tables(tables.dp_tables, tables);
+#endif
     }
 }
 

@@ -3,10 +3,12 @@ add_executable(solver_tests
     hold_mask_test.cc
     transition_test.cc
     score_table_test.cc
+    race_tables_test.cc
     solver_request_test.cc
     solver_resolve_test.cc
     softmax_test.cc
     dp_tables_test.cc
+    dp_fine_test.cc
     middle_dp_test.cc
 )
 target_link_libraries(solver_tests PRIVATE solver gtest_main)

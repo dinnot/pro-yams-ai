@@ -119,7 +119,7 @@ static ValidationResult validate_training(const AppConfig& cfg) {
         r.fail("training.max_checkpoints must be positive");
 
     // Temperature
-    const bool corrected_mc = tc.td_mode == TDMode::kMCControl;
+    const bool corrected_mc = uses_chance_controls(tc.td_mode);
     if (tc.initial_temperature <= 0.0 && !corrected_mc)
         r.fail("training.initial_temperature must be positive");
     if (tc.min_temperature <= 0.0 && !corrected_mc)
@@ -142,7 +142,9 @@ static ValidationResult validate_training(const AppConfig& cfg) {
             r.fail("mc_control requires all exploration temperatures/epsilon to be zero");
         if (tc.initial_heuristic_weight != 0.0 || tc.use_duel_margin_maximization || tc.use_pbrs)
             r.fail("mc_control requires no heuristic mixture, margin targets, or PBRS");
-        if (m.game_variant != kGameVariant1v1 || m.loss_function != "mse" ||
+        if (tc.td_mode == TDMode::kTDLambdaControl) {
+            if (m.output_activation != "sigmoid") r.fail("tdlambda_control requires a sigmoid model");
+        } else if (m.game_variant != kGameVariant1v1 || m.loss_function != "mse" ||
             m.output_activation != "sigmoid")
             r.fail("mc_control requires a 1v1 sigmoid model with MSE loss");
     }

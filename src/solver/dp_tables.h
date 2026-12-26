@@ -111,6 +111,7 @@ private:
 constexpr int kDPNumTurns        = 79;     // T = 0..78
 constexpr int kDPNumVariants     = 5;
 constexpr int kDPUpperStates     = 6400;
+constexpr int kDPUpperStatesFine = 15625;  // 5^6 (adds 3-of-a-kind buckets 9/12/15/18)
 constexpr int kDPMiddleStates    = 1690;   // 13(ss_min)×13(ls_min)×10(ss_cap)
 constexpr int kDPLowerStates     = 17640;
 constexpr int kDPUpperRMax       = 100;
@@ -180,10 +181,18 @@ struct DPTables {
     // dp_low[T][var][sc]
     DPBuffer<DPVal> dp_low;
 
+    // Optional finer upper-section DP tables (kDPUpperStatesFine = 5^6 states,
+    // adding 3-of-a-kind thresholds 9/12/15/18 on rows 3s-6s). Only populated
+    // when init_dp_fine_tables() is called.
+    DPBuffer<float> dp_t1_fine;
+    DPBuffer<float> dp_t4_fine;
+    DPBuffer<float> dp_t5_fine;
+
     // Owns the mmap region when tables are loaded from cache. The DPBuffer
-    // views above point into this region; declare it last so it outlives them
-    // and on destruction is freed only after the views are released.
+    // views above point into this region; declare them last so they outlive
+    // the views and on destruction are freed only after the views are released.
     std::unique_ptr<DPMmap> mapped;
+    std::unique_ptr<DPMmap> mapped_fine;
 
     // When set, the six get_*_prob/get_*_ev query functions below call
     // through here instead of reading dp_t1/dp_t4/dp_mid/dp_low, which can
@@ -217,6 +226,8 @@ struct DPTables {
 // =========================================================================
 int  encode_upper (const int8_t Sc[6]);
 void decode_upper (int id, int8_t Sc[6]);
+int  encode_upper_fine(const int8_t Sc[6]);
+void decode_upper_fine(int id, int8_t Sc[6]);
 int  encode_middle(int8_t ss, int8_t ls, int8_t ss_cap);
 void decode_middle(int id, int8_t Sc[3]);
 int  encode_lower (const int8_t Sc[5]);
@@ -236,12 +247,22 @@ void init_dp_tables(DPTables& dp,
                     const PrecomputedTables& tables,
                     const std::string& cache_path = "cache/dp_tables/dp_v1.bin");
 
+// Opt-in loader/builder for the fine upper-section tables (dp_t1_fine,
+// dp_t4_fine, dp_t5_fine). Checks env var DP_FINE_CACHE, else
+// cache/dp_tables/dp_fine_v1.bin, else
+// /home/sorin/pro_yams_ai/cache/dp_tables/dp_fine_v1.bin. Computes and writes
+// atomically via temp file + rename if no valid cache exists.
+void init_dp_fine_tables(DPTables& dp, const PrecomputedTables& tables);
+
 // =========================================================================
 // Query API — O(1) lookups after initialisation.
 // =========================================================================
-float get_upper_prob (const DPTables& dp, Variant v, const int8_t Sc[6], int T, int R);
-float get_upper_ev   (const DPTables& dp, Variant v, const int8_t Sc[6], int T, int current_sum);
-float get_upper_ev_sq(const DPTables& dp, Variant v, const int8_t Sc[6], int T, int current_sum);
+float get_upper_prob      (const DPTables& dp, Variant v, const int8_t Sc[6], int T, int R);
+float get_upper_ev        (const DPTables& dp, Variant v, const int8_t Sc[6], int T, int current_sum);
+float get_upper_ev_sq     (const DPTables& dp, Variant v, const int8_t Sc[6], int T, int current_sum);
+float get_upper_prob_fine (const DPTables& dp, Variant v, const int8_t Sc[6], int T, int R);
+float get_upper_ev_fine   (const DPTables& dp, Variant v, const int8_t Sc[6], int T, int current_sum);
+float get_upper_ev_sq_fine(const DPTables& dp, Variant v, const int8_t Sc[6], int T, int current_sum);
 float get_middle_prob(const DPTables& dp, Variant v, const int8_t Sc[3], int T);
 float get_middle_ev  (const DPTables& dp, Variant v, const int8_t Sc[3], int T);
 float get_middle_ev_sq(const DPTables& dp, Variant v, const int8_t Sc[3], int T);

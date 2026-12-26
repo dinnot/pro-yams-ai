@@ -13,6 +13,10 @@ constexpr int8_t kVals3s[]  = {-1, 0, 12, 15};
 constexpr int8_t kVals4s[]  = {-1, 0, 16, 20};
 constexpr int8_t kVals5s[]  = {-1, 0, 20, 25};
 constexpr int8_t kVals6s[]  = {-1, 0, 24, 30};
+constexpr int8_t kVals3sFine[] = {-1, 0,  9, 12, 15};
+constexpr int8_t kVals4sFine[] = {-1, 0, 12, 16, 20};
+constexpr int8_t kVals5sFine[] = {-1, 0, 15, 20, 25};
+constexpr int8_t kVals6sFine[] = {-1, 0, 18, 24, 30};
 constexpr int8_t kValsMid[] = {-1, 0, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
 constexpr int8_t kValsFH[]  = {-1, 0, 27, 28, 30, 31, 32, 33, 34, 35, 36, 37,
                                38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 50};
@@ -104,6 +108,20 @@ void build_Sc(int p, int col, const BoardStateT<Traits>& board,
         } else {
             Sc_L[i] = snap_gmax(ctx.golden_max[col][8 + i], l_vals[i], l_counts[i]);
             ++EL;
+        }
+    }
+}
+
+template <typename Traits>
+void build_Sc_upper_fine(int p, int col, const BoardStateT<Traits>& board,
+                         const GameContextT<Traits>& ctx,
+                         int8_t Sc_U[6]) {
+    const int8_t* u_vals[] = {kVals1s, kVals2s, kVals3sFine, kVals4sFine, kVals5sFine, kVals6sFine};
+    for (int i = 0; i < 6; ++i) {
+        if (board.cells[p][col][i] != kCellEmpty) {
+            Sc_U[i] = -1;
+        } else {
+            Sc_U[i] = snap_gmax(ctx.golden_max[col][i], u_vals[i], 5);
         }
     }
 }
@@ -211,6 +229,12 @@ template void build_Sc<Yams2v2>(int, int, const BoardStateT<Yams2v2>&,
                                 const GameContextT<Yams2v2>&,
                                 int8_t[6], int8_t[3], int8_t[5],
                                 int&, int&, int&);
+template void build_Sc_upper_fine<Yams1v1>(int, int, const BoardStateT<Yams1v1>&,
+                                           const GameContextT<Yams1v1>&,
+                                           int8_t[6]);
+template void build_Sc_upper_fine<Yams2v2>(int, int, const BoardStateT<Yams2v2>&,
+                                           const GameContextT<Yams2v2>&,
+                                           int8_t[6]);
 template float get_E_raw<Yams1v1>(int, int, int, const BoardStateT<Yams1v1>&,
                                   const GameContextT<Yams1v1>&, const DPTables&);
 template float get_E_raw<Yams2v2>(int, int, int, const BoardStateT<Yams2v2>&,

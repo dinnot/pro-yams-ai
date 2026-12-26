@@ -15,10 +15,11 @@ static TDMode parse_td_mode(const std::string& s) {
     if (s == "margin_mc") return TDMode::kMarginMC;
     if (s == "mc")        return TDMode::kMC;
     if (s == "mc_control") return TDMode::kMCControl;
+    if (s == "tdlambda_control") return TDMode::kTDLambdaControl;
     if (s == "td0")       return TDMode::kTD0;
     if (s == "tdlambda")  return TDMode::kTDLambda;
     throw std::runtime_error("Unknown td_mode value: '" + s +
-                             "' (expected: mc, mc_control, margin_mc, td0, tdlambda)");
+                             "' (expected: mc, mc_control, margin_mc, td0, tdlambda, tdlambda_control)");
 }
 
 static TeacherKind parse_teacher_kind(const std::string& s) {

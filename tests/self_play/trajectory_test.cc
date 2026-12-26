@@ -380,3 +380,67 @@ TEST(TrajectoryTest, TD0_ExcludedSeatValuesDoNotLeakIntoTargets) {
                                        t2, 7, /*exclude_player=*/0), 3);
     for (int i = 0; i < 3; ++i) EXPECT_NEAR(t2[i].target, s2[i].target, 1e-12);
 }
+
+// ---------------------------------------------------------------------------
+// tdlambda_control: TD(lambda) with future dice luck removed.
+// ---------------------------------------------------------------------------
+namespace {
+struct ToyStep { int player; double v, r; };
+std::vector<double> toy_targets(const std::vector<ToyStep>& steps, double result,
+                                TDMode mode, double lambda, int exclude = -1) {
+    auto game = std::make_unique<GameInstance>();
+    game->trajectory_length = static_cast<int>(steps.size());
+    game->result = result;
+    for (size_t i = 0; i < steps.size(); ++i) {
+        auto& s = game->trajectory[i];
+        s.player = static_cast<int8_t>(steps[i].player);
+        s.value = steps[i].v;
+        s.chance_realized_value = steps[i].r;
+        s.chance_control_valid = true;
+        s.is_exploratory = false;
+        s.pbrs_reward = 0;
+    }
+    std::vector<TrainingSample> out(steps.size());
+    const int n = extract_training_samples<Yams1v1>(*game, mode, lambda, false, 1.0, false,
+                                                    out.data(), static_cast<int>(out.size()), exclude);
+    std::vector<double> t;
+    for (int i = 0; i < n; ++i) t.push_back(out[i].target);
+    return t;
+}
+}  // namespace
+
+TEST(ChanceCorrectedTDLambda, LambdaOneIsTheFullCorrectedReturn) {
+    const std::vector<ToyStep> s = {{0, .5, .6}, {1, .4, .7}, {0, .35, .2}, {1, .8, .75}};
+    for (double res : {0.0, 0.5, 1.0}) {
+        const auto a = toy_targets(s, res, TDMode::kTDLambdaControl, 1.0);
+        const auto b = toy_targets(s, res, TDMode::kMCControl, 1.0);
+        ASSERT_EQ(a.size(), b.size());
+        for (size_t i = 0; i < a.size(); ++i) EXPECT_NEAR(a[i], b[i], 1e-9);
+    }
+}
+
+TEST(ChanceCorrectedTDLambda, SameMeanAsTDLambdaAndLessNoise) {
+    // Three turns, each with a fair coin of luck around an inaccurate value.
+    // Enumerate all outcomes; the last realized value need not match the result.
+    const double lambda = 0.95;
+    for (int exclude : {-1, 1}) {
+        std::vector<double> mean_plain(3), mean_corr(3), sq_plain(3), sq_corr(3);
+        for (int m = 0; m < 8; ++m) {
+            const double d1 = (m & 1) ? .2 : -.2, d2 = (m & 2) ? .15 : -.15, d3 = (m & 4) ? .3 : -.3;
+            // team-0 view: values drift with the luck so far
+            const double v1 = .5, r1 = v1 + d1, v2 = r1 + .02, r2 = v2 + d2, v3 = r2 - .01, r3 = v3 + d3;
+            const std::vector<ToyStep> s = {{0, v1, r1}, {1, 1 - v2, 1 - r2}, {0, v3, r3}};
+            const double res = r3 > .5 ? 1.0 : 0.0;
+            const auto p = toy_targets(s, res, TDMode::kTDLambda, lambda, exclude);
+            const auto c = toy_targets(s, res, TDMode::kTDLambdaControl, lambda, exclude);
+            ASSERT_EQ(p.size(), c.size());
+            for (size_t i = 0; i < p.size(); ++i) {
+                mean_plain[i] += p[i] / 8; mean_corr[i] += c[i] / 8;
+                sq_plain[i] += (p[i] - (i == 0 ? r1 : 0)) * (p[i] - (i == 0 ? r1 : 0)) / 8;
+                sq_corr[i] += (c[i] - (i == 0 ? r1 : 0)) * (c[i] - (i == 0 ? r1 : 0)) / 8;
+            }
+        }
+        for (int i = 0; i < 3; ++i) EXPECT_NEAR(mean_plain[i], mean_corr[i], 1e-6) << i << " ex " << exclude;
+        EXPECT_LT(sq_corr[0], sq_plain[0]);
+    }
+}

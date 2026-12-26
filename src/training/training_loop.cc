@@ -172,6 +172,13 @@ TrainingLoopT<Traits>::TrainingLoopT(const TrainingConfig& config,
         (!std::isfinite(config_.past_opponent_probability) || config_.past_opponent_probability <= 0 ||
          config_.past_opponent_probability > 1))
         throw std::invalid_argument("fixed opponent requires past_opponent_probability in (0,1]");
+    if (config_.td_mode == TDMode::kTDLambdaControl &&
+        (mc.output_activation != "sigmoid" || config_.initial_temperature != 0.0 ||
+         config_.min_temperature != 0.0 || config_.initial_epsilon != 0.0 ||
+         config_.initial_heuristic_weight != 0.0 || config_.use_duel_margin_maximization ||
+         config_.use_pbrs))
+        throw std::invalid_argument("tdlambda_control requires greedy unshaped sigmoid training");
+    if (config_.td_mode == TDMode::kTDLambdaControl) mc.unclipped_regression_targets = true;
     if (config_.td_mode == TDMode::kMCControl) {
         if (mc.game_variant != kGameVariant1v1 || mc.loss_function != "mse" ||
             mc.output_activation != "sigmoid" || config_.initial_temperature != 0.0 ||
@@ -201,7 +208,7 @@ TrainingLoopT<Traits>::TrainingLoopT(const TrainingConfig& config,
     solver_config_.placement_temperature = temperature_;
     solver_config_.hold_temperature      = temperature_;
     solver_config_.exploration_enabled   = (temperature_ > 0.0);
-    solver_config_.record_chance_control = (config_.td_mode == TDMode::kMCControl);
+    solver_config_.record_chance_control = uses_chance_controls(config_.td_mode);
     solver_config_.counterfactual_start_probability = config_.counterfactual_start_probability;
     solver_config_.counterfactual_max_value_gap = config_.counterfactual_max_value_gap;
     solver_config_.debug_mode            = config_.debug_mode;
@@ -268,7 +275,7 @@ TrainingMetrics TrainingLoopT<Traits>::metrics() const {
 
 template <typename Traits>
 void TrainingLoopT<Traits>::run(int num_steps) {
-    if (config_.td_mode == TDMode::kMCControl &&
+    if (uses_chance_controls(config_.td_mode) &&
         (temperature_ != 0.0 || epsilon_ != 0.0 || heuristic_weight_ != 0.0))
         throw std::invalid_argument("mc_control cannot resume an exploratory or heuristic policy");
     std::filesystem::create_directories(config_.checkpoint_dir);

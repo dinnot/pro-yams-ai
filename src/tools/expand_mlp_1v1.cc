@@ -56,15 +56,17 @@ int main(int argc, char** argv) try {
     torch::set_num_interop_threads(1);
     torch::manual_seed(seed);
     auto src_cfg = ModelTrainer::config_from_checkpoint(parent);
-    if (src_cfg.game_variant != kGameVariant1v1 || src_cfg.architecture != "mlp" ||
+    if ((src_cfg.game_variant != kGameVariant1v1 && src_cfg.game_variant != kGameVariant2v2) || src_cfg.architecture != "mlp" ||
         src_cfg.output_activation != "sigmoid" || src_cfg.hidden_layers != 3 ||
-        !is_compatible_tensor_layout<Yams1v1>(src_cfg.tensor_version, src_cfg.input_size) ||
+        !(src_cfg.game_variant == kGameVariant2v2
+              ? is_compatible_tensor_layout<Yams2v2>(src_cfg.tensor_version, src_cfg.input_size)
+              : is_compatible_tensor_layout<Yams1v1>(src_cfg.tensor_version, src_cfg.input_size)) ||
         (width < src_cfg.hidden_width || (active && width == src_cfg.hidden_width)))
-        throw std::runtime_error("need a compatible three-layer 1v1 sigmoid MLP; equal width requires --zero-branch");
+        throw std::runtime_error("need a compatible three-layer sigmoid MLP; equal width requires --zero-branch");
     auto cfg = src_cfg;
     cfg.hidden_width = width;
-    cfg.input_size = Yams1v1::kTensorSize;
-    cfg.tensor_version = latest_tensor_version_for_game(kGameVariant1v1);
+    cfg.input_size = src_cfg.game_variant == kGameVariant2v2 ? Yams2v2::kTensorSize : Yams1v1::kTensorSize;
+    cfg.tensor_version = latest_tensor_version_for_game(src_cfg.game_variant);
     if (cfg.input_size < src_cfg.input_size)
         throw std::runtime_error("input narrowing is unsupported");
     auto x = read_rows(calibration, cfg.input_size);
